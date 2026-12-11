@@ -10,11 +10,9 @@ gunicorn==21.2.0
 PyPDF2==3.0.1
 python-docx==1.1.0
 
-# AI/ML Libraries
-sentence-transformers==2.3.1
-torch==2.1.1
-transformers==4.36.0
-huggingface-hub==0.20.0
+# Embeddings
+# The app uses a built-in NumPy hashing embedder by default.
+# Install requirements-ml.txt separately for optional sentence-transformers support.
 
 # Vector Database
 faiss-cpu==1.7.4

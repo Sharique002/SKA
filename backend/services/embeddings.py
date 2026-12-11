@@ -1,35 +1,139 @@
 """
-Embedding generation service using sentence transformers
+Embedding generation service
 """
-from typing import List
+from typing import Iterable, List
+import hashlib
+import os
+import re
+import ssl
+
 import numpy as np
 
 
 # Global model instance
 _model = None
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+class HashingEmbeddingModel:
+    """Small deterministic embedder that keeps Docker builds lightweight."""
+
+    def __init__(self, dimension: int = 384):
+        self.dimension = int(dimension)
+
+    def get_sentence_embedding_dimension(self) -> int:
+        return self.dimension
+
+    def encode(self, texts: Iterable[str], show_progress_bar: bool = False,
+               convert_to_numpy: bool = True):
+        embeddings = [self._embed(text) for text in texts]
+        result = np.vstack(embeddings).astype(np.float32)
+        if convert_to_numpy:
+            return result
+        return result.tolist()
+
+    def _embed(self, text: str) -> np.ndarray:
+        tokens = _TOKEN_RE.findall((text or "").lower())
+        vector = np.zeros(self.dimension, dtype=np.float32)
+
+        if not tokens:
+            return vector
+
+        features = list(tokens)
+        features.extend(f"{left}_{right}" for left, right in zip(tokens, tokens[1:]))
+
+        for feature in features:
+            digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+            bucket = int.from_bytes(digest[:4], "little") % self.dimension
+            sign = 1.0 if digest[4] & 1 else -1.0
+            vector[bucket] += sign
+
+        norm = np.linalg.norm(vector)
+        if norm > 0:
+            vector /= norm
+
+        return vector
+
+
+def _disable_ssl_verification_for_model_downloads():
+    """Optional escape hatch for corporate proxies with self-signed certs."""
+    os.environ['CURL_CA_BUNDLE'] = ''
+    os.environ['REQUESTS_CA_BUNDLE'] = ''
+
+    import requests
+    requests.packages.urllib3.disable_warnings()
+    original_session_init = requests.Session.__init__
+
+    def patched_session_init(self, *args, **kwargs):
+        original_session_init(self, *args, **kwargs)
+        self.verify = False
+
+    requests.Session.__init__ = patched_session_init
+
+    try:
+        default_context = ssl.create_default_context()
+        default_context.check_hostname = False
+        default_context.verify_mode = ssl.CERT_NONE
+        ssl._create_default_https_context = ssl._create_unverified_context
+    except Exception:
+        pass
 
 
 def get_model():
     """
     Load and cache the embedding model
-    Using sentence-transformers for high-quality embeddings
     """
     global _model
     
     if _model is None:
-        try:
-            from sentence_transformers import SentenceTransformer
-            
-            # Use a lightweight but effective model
-            # Options: 'all-MiniLM-L6-v2' (fast), 'all-mpnet-base-v2' (better quality)
-            model_name = 'all-MiniLM-L6-v2'
-            print(f"Loading embedding model: {model_name}")
-            _model = SentenceTransformer(model_name)
-            print("Model loaded successfully")
-        except Exception as e:
-            raise Exception(f"Error loading embedding model: {str(e)}")
+        backend = get_embedding_backend()
+
+        if backend == 'sentence-transformers':
+            try:
+                os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
+                os.environ.setdefault('TRANSFORMERS_OFFLINE', '0')
+
+                if os.getenv('SKA_DISABLE_SSL_VERIFY', '').lower() in {'1', 'true', 'yes'}:
+                    _disable_ssl_verification_for_model_downloads()
+
+                from sentence_transformers import SentenceTransformer
+
+                model_name = os.getenv('SKA_SENTENCE_MODEL', 'all-MiniLM-L6-v2')
+                print(f"Loading embedding model: {model_name}")
+                _model = SentenceTransformer(model_name)
+                print("Sentence-transformers model loaded successfully")
+            except ImportError as e:
+                raise Exception(
+                    "sentence-transformers backend requested, but optional ML "
+                    "packages are not installed. Install requirements-ml.txt "
+                    "or unset SKA_EMBEDDING_BACKEND."
+                ) from e
+            except Exception as e:
+                raise Exception(f"Error loading embedding model: {str(e)}")
+        else:
+            dimension = int(os.getenv('SKA_EMBEDDING_DIM', '384'))
+            _model = HashingEmbeddingModel(dimension)
+            print(f"[INFO] Using built-in hashing embeddings ({dimension} dimensions)")
     
     return _model
+
+
+def get_embedding_backend() -> str:
+    """Return the normalized embedding backend name."""
+    backend = os.getenv('SKA_EMBEDDING_BACKEND', 'hash').strip().lower()
+    if backend in {'sentence-transformers', 'sentence_transformers', 'transformers'}:
+        return 'sentence-transformers'
+    return 'hash'
+
+
+def get_embedding_backend_id() -> str:
+    """Return a stable identifier for persisted embedding compatibility."""
+    backend = get_embedding_backend()
+    if backend == 'sentence-transformers':
+        model_name = os.getenv('SKA_SENTENCE_MODEL', 'all-MiniLM-L6-v2')
+        return f"{backend}:{model_name}"
+    dimension = int(os.getenv('SKA_EMBEDDING_DIM', '384'))
+    return f"{backend}:{dimension}"
 
 
 def generate_embeddings(texts: List[str]) -> List[np.ndarray]:

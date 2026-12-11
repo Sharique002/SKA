@@ -17,6 +17,48 @@ _index = None
 _index_to_chunk_id = {}
 
 
+def _refresh_stale_embeddings(cursor, conn):
+    """Regenerate stored vectors when the configured embedding backend changes."""
+    from services.embeddings import (
+        generate_embeddings,
+        get_embedding_backend_id,
+        get_embedding_dimension,
+    )
+
+    backend_id = get_embedding_backend_id()
+    dimension = get_embedding_dimension()
+
+    cursor.execute('''
+        SELECT chunk_id, content
+        FROM chunks
+        WHERE embedding IS NULL
+           OR COALESCE(embedding_backend, '') != ?
+           OR COALESCE(embedding_dim, 0) != ?
+        ORDER BY document_id, chunk_index
+    ''', (backend_id, dimension))
+
+    rows = cursor.fetchall()
+    if not rows:
+        return backend_id, dimension
+
+    print(f"[INFO] Refreshing {len(rows)} embeddings for backend {backend_id}")
+    batch_size = 64
+    for i in range(0, len(rows), batch_size):
+        batch = rows[i:i + batch_size]
+        texts = [row[1] for row in batch]
+        embeddings = generate_embeddings(texts)
+
+        for (chunk_id, _), embedding in zip(batch, embeddings):
+            cursor.execute('''
+                UPDATE chunks
+                SET embedding = ?, embedding_backend = ?, embedding_dim = ?
+                WHERE chunk_id = ?
+            ''', (embedding.astype(np.float32).tobytes(), backend_id, dimension, chunk_id))
+
+    conn.commit()
+    return backend_id, dimension
+
+
 def _get_or_create_index(dimension: int):
     """Get existing index or create new one"""
     global _index
@@ -26,7 +68,7 @@ def _get_or_create_index(dimension: int):
     return _index
 
 
-def initialize_index(db_path: str, dimension: int = 384):
+def initialize_index(db_path: str, dimension: int = 384, refresh_stale: bool = True):
     """Initialize FAISS index from embeddings stored in database"""
     global _index, _index_to_chunk_id
 
@@ -42,7 +84,21 @@ def initialize_index(db_path: str, dimension: int = 384):
         cursor = conn.cursor()
 
         try:
-            cursor.execute('SELECT chunk_id, embedding FROM chunks WHERE embedding IS NOT NULL')
+            backend_id = None
+            if refresh_stale:
+                backend_id, dimension = _refresh_stale_embeddings(cursor, conn)
+                _index = faiss.IndexFlatL2(int(dimension))
+
+            if backend_id:
+                cursor.execute('''
+                    SELECT chunk_id, embedding
+                    FROM chunks
+                    WHERE embedding IS NOT NULL
+                      AND embedding_backend = ?
+                      AND embedding_dim = ?
+                ''', (backend_id, int(dimension)))
+            else:
+                cursor.execute('SELECT chunk_id, embedding FROM chunks WHERE embedding IS NOT NULL')
             rows = cursor.fetchall()
 
             if rows:
@@ -127,13 +183,16 @@ def store_embeddings(chunk_ids: List[str], embeddings: List[np.ndarray],
         conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
 
+        from services.embeddings import get_embedding_backend_id
+        backend_id = get_embedding_backend_id()
+
         for chunk_id, embedding in zip(chunk_ids, embeddings):
             emb_blob = embedding.astype(np.float32).tobytes()
             cursor.execute('''
                 UPDATE chunks
-                SET embedding = ?
+                SET embedding = ?, embedding_backend = ?, embedding_dim = ?
                 WHERE chunk_id = ?
-            ''', (emb_blob, chunk_id))
+            ''', (emb_blob, backend_id, embedding_dim, chunk_id))
 
         conn.commit()
         conn.close()
@@ -247,7 +306,7 @@ def delete_document_embeddings(document_id: int, db_path: str):
         _index_to_chunk_id.clear()
 
         from services.embeddings import get_embedding_dimension
-        initialize_index(db_path, get_embedding_dimension())
+        initialize_index(db_path, get_embedding_dimension(), refresh_stale=False)
 
         print(f"Removed embeddings for document {document_id}")
 

@@ -1,5 +1,6 @@
 services:
   backend:
+    build: .
     image: ska-backend
     container_name: ska-backend
     ports:
@@ -15,6 +16,7 @@ services:
     restart: unless-stopped
 
   frontend:
+    build: ./frontend
     image: ska-frontend
     container_name: ska-frontend
     ports:

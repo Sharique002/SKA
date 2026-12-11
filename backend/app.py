@@ -64,17 +64,30 @@ def init_database():
             chunk_index INTEGER NOT NULL,
             metadata TEXT,
             embedding BLOB,
+            embedding_backend TEXT,
+            embedding_dim INTEGER,
             FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
         )
     ''')
 
-    # Add embedding column to existing chunks table if it doesn't exist
+    # Add embedding columns to existing chunks table if they don't exist
     try:
         cursor.execute('PRAGMA table_info(chunks)')
         columns = [row[1] for row in cursor.fetchall()]
-        if 'embedding' not in columns:
-            cursor.execute('ALTER TABLE chunks ADD COLUMN embedding BLOB')
-            print("[INFO] Added embedding column to chunks table")
+
+        def ensure_column(name, ddl):
+            if name in columns:
+                return
+            try:
+                cursor.execute(ddl)
+                print(f"[INFO] Added {name} column to chunks table")
+            except sqlite3.OperationalError as e:
+                if 'duplicate column name' not in str(e).lower():
+                    raise
+
+        ensure_column('embedding', 'ALTER TABLE chunks ADD COLUMN embedding BLOB')
+        ensure_column('embedding_backend', 'ALTER TABLE chunks ADD COLUMN embedding_backend TEXT')
+        ensure_column('embedding_dim', 'ALTER TABLE chunks ADD COLUMN embedding_dim INTEGER')
     except Exception as e:
         print(f"[WARN] Could not update chunks table: {e}")
 

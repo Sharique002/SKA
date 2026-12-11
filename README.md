@@ -2,7 +2,7 @@
 
 > Upload documents, ask questions, get AI-powered answers — all running locally.
 
-SKA is a **Retrieval-Augmented Generation (RAG)** application that lets you upload documents (PDF, Word, TXT, Markdown), automatically chunks and embeds the content using `sentence-transformers`, stores vectors in a FAISS index, and answers natural-language questions by retrieving the most relevant passages.
+SKA is a **Retrieval-Augmented Generation (RAG)** application that lets you upload documents (PDF, Word, TXT, Markdown), automatically chunks and embeds the content using a local embedding backend, stores vectors in a FAISS index, and answers natural-language questions by retrieving the most relevant passages.
 
 No external API keys required — everything runs on your machine.
 
@@ -34,7 +34,7 @@ No external API keys required — everything runs on your machine.
 - **Document Upload** — PDF, DOCX, TXT, and Markdown files
 - **Text Extraction** — Automatic extraction from all supported formats
 - **Semantic Chunking** — Smart paragraph-aware chunking with overlap
-- **Vector Embeddings** — `all-MiniLM-L6-v2` via sentence-transformers (384-dim)
+- **Vector Embeddings** — Built-in local hashing embedder (384-dim), with optional sentence-transformers support
 - **FAISS Search** — Fast similarity search over all uploaded content
 - **RAG Answers** — Synthesized answers with source attribution and confidence scores
 - **Document Management** — View, delete, and track all uploaded documents
@@ -48,7 +48,7 @@ No external API keys required — everything runs on your machine.
 |-------|------------|
 | Frontend | React 18, Vite, Tailwind CSS, Axios, React Router, Lucide Icons |
 | Backend | Python 3.11, Flask, Flask-CORS, Gunicorn |
-| AI/ML | sentence-transformers, FAISS, PyTorch |
+| AI/ML | NumPy hashing embeddings, FAISS; optional sentence-transformers/PyTorch |
 | Database | SQLite (metadata), FAISS IndexFlatL2 (vectors, in-memory) |
 | Document Parsing | PyPDF2, python-docx |
 
@@ -143,7 +143,7 @@ python backend/app.py
 
 Backend starts at: **http://localhost:5000**
 
-> The first run downloads the `all-MiniLM-L6-v2` model (~80 MB). Subsequent starts are instant.
+> The default embedding backend runs locally with no model download. For higher-quality sentence-transformers embeddings, install `requirements-ml.txt` and set `SKA_EMBEDDING_BACKEND=sentence-transformers`.
 
 ### Terminal 2 — Frontend
 
@@ -254,7 +254,7 @@ Maximum file size: **100 MB**
 1. **Upload** — User uploads a document via the frontend
 2. **Extract** — Backend extracts raw text using PyPDF2 / python-docx
 3. **Chunk** — Text is split into ~700-character chunks with 100-char overlap, preserving paragraph boundaries
-4. **Embed** — Each chunk is converted to a 384-dimensional vector using `all-MiniLM-L6-v2`
+4. **Embed** — Each chunk is converted to a 384-dimensional vector using the configured embedding backend
 5. **Store** — Vectors are added to a FAISS IndexFlatL2 (in-memory); metadata and embeddings stored in SQLite
 6. **Query** — User asks a question → query is embedded → FAISS returns top-K similar chunks
 7. **Answer** — RAG module synthesizes a concise answer from the retrieved chunks, with source attribution
@@ -269,7 +269,7 @@ Maximum file size: **100 MB**
 | Port 3000 already in use | Kill the other process or change port in `frontend/vite.config.js` |
 | Port 5000 already in use | Kill the other process or set `PORT=5001` environment variable |
 | `pip install` fails | Make sure you're inside the virtual environment (`venv`) |
-| Model download slow | First run downloads ~80 MB. Use a stable connection |
+| Need sentence-transformers quality | Install `requirements-ml.txt`, set `SKA_EMBEDDING_BACKEND=sentence-transformers`, and use a stable connection for the first model download |
 | Docker build fails | Run `docker-compose build --no-cache` to rebuild from scratch |
 
 ---

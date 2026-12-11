@@ -1,0 +1,13 @@
+# Optional higher-quality embedding backend
+#
+# Install this only if you want to run:
+#   SKA_EMBEDDING_BACKEND=sentence-transformers
+#
+# The CPU-only PyTorch wheel avoids downloading CUDA/NVIDIA packages.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+sentence-transformers==2.3.1
+torch==2.1.1+cpu; platform_system != "Darwin"
+torch==2.1.1; platform_system == "Darwin"
+transformers==4.36.0
+huggingface-hub==0.20.0

@@ -2,14 +2,27 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
+# Set environment variables to keep builds predictable and logs focused
+ENV PIP_DEFAULT_TIMEOUT=1000 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PYTHONUNBUFFERED=1
+
+# Install runtime libraries needed by ML/vector wheels
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libgomp1 \
     && rm -rf /var/lib/apt/lists/*
+
+# Upgrade pip, setuptools, and wheel first to ensure smooth installs
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 
 # Copy requirements
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+
+# Install dependencies with verbose output and longer timeout
+RUN pip install --timeout 1000 --retries 3 -r requirements.txt
 
 # Copy backend only
 COPY backend backend/
