@@ -82,7 +82,13 @@ def query_knowledge():
             # Step 2: Search for similar chunks
             print(f"[INFO] Searching for similar chunks...")
             from services.vectordb import search_similar
-            similar_chunks = search_similar(query_embedding, top_k=top_k, filter_docs=filter_docs, db_path=current_app.config['DATABASE'])
+            similar_chunks = search_similar(
+                query_embedding,
+                top_k=top_k,
+                filter_docs=filter_docs,
+                db_path=current_app.config['DATABASE'],
+                query_text=query_text,
+            )
             print(f"[INFO] Found {len(similar_chunks)} similar chunks")
 
         except Exception as e:

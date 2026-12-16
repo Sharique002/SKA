@@ -10,10 +10,71 @@ _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could",
     "did", "do", "does", "for", "from", "had", "has", "have", "how", "i",
     "in", "is", "it", "its", "may", "might", "of", "on", "or", "shall",
-    "should", "that", "the", "their", "there", "these", "they", "this",
+    "should", "tell", "that", "the", "their", "there", "these", "they", "this",
     "those", "to", "was", "were", "what", "when", "where", "which", "who",
-    "whom", "why", "will", "with", "would", "you", "your"
+    "whom", "why", "will", "with", "would", "you", "your", "about", "me", "please"
 })
+
+
+def _stem_token(token: str) -> str:
+    if len(token) <= 4:
+        return token
+    for suffix in ("ation", "tions", "ments", "ment", "ing", "ies", "ied", "ed", "es", "ly", "s"):
+        if token.endswith(suffix) and len(token) - len(suffix) >= 3:
+            if suffix in ("ies", "ied"):
+                return token[:-3] + "y"
+            return token[:-len(suffix)]
+    return token
+
+
+def _is_summary_query(query: str) -> bool:
+    q = (query or "").lower()
+    patterns = (
+        "summar", "overview", "main topic", "key point", "what is this",
+        "what is the document", "about this", "main idea", "main conclusion",
+        "table of contents", "outline"
+    )
+    return any(p in q for p in patterns)
+
+
+def _normalize_chunk_text(text: str) -> str:
+    # Unwrap mid-sentence line breaks common in PDF extraction while keeping paragraph breaks
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"(?<![.!?:;])\n(?=[a-z0-9(\[])", " ", text)
+    text = re.sub(r"[^\S\n]+", " ", text)
+    return text.strip()
+
+
+def _extract_candidate_units(content: str) -> List[str]:
+    """Build coherent sentence/heading+body units from a chunk."""
+    normalized = _normalize_chunk_text(content)
+    blocks = [b.strip() for b in re.split(r"\n+", normalized) if b.strip()]
+    units: List[str] = []
+
+    i = 0
+    while i < len(blocks):
+        block = blocks[i]
+        # Pair short headings (e.g. "Installation" or "Key Dates:") with their following block
+        is_heading = (len(block) < 85 and block[-1] not in ".!?" and i + 1 < len(blocks))
+        if is_heading:
+            combined = f"{block}: {blocks[i + 1]}" if not block.endswith(":") else f"{block} {blocks[i + 1]}"
+            units.append(combined)
+            i += 2
+            continue
+
+        sentences = re.split(r"(?<=[.!?])\s+", block)
+        for idx, s in enumerate(sentences):
+            s = s.strip()
+            if not s:
+                continue
+            # Include the following sentence when current sentence is short for context
+            if len(s) < 65 and idx + 1 < len(sentences):
+                units.append(f"{s} {sentences[idx + 1].strip()}")
+            else:
+                units.append(s)
+        i += 1
+
+    return units
 
 
 def generate_answer(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]:
@@ -28,15 +89,15 @@ def generate_answer(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]
         Tuple of (answer, confidence_score)
     """
     if not similar_chunks:
-        return "I couldn't find relevant information to answer your query.", 0.0
+        return "I couldn't find relevant information in your uploaded documents to answer that question.", 0.0
 
     try:
-        # Generate answer from chunks
-        answer = generate_answer_from_context(query, similar_chunks)
-
-        # Calculate confidence based on similarity scores
-        avg_similarity = sum(chunk.get('similarity', 0) for chunk in similar_chunks) / len(similar_chunks)
-        confidence = min(avg_similarity * 1.2, 1.0)  # Scale up slightly
+        answer, lexical_conf = generate_answer_from_context(query, similar_chunks)
+        top_sim = float(similar_chunks[0].get('similarity', 0.0))
+        if _is_summary_query(query):
+            confidence = min(max(top_sim * 1.1, 0.55), 0.95)
+        else:
+            confidence = min(max(0.6 * lexical_conf + 0.4 * top_sim, 0.0), 0.98)
 
         print(f"[INFO] Generated answer with confidence: {confidence:.2f}")
         return answer, confidence
@@ -46,38 +107,30 @@ def generate_answer(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]
         return f"Error generating answer: {str(e)}", 0.0
 
 
-def generate_answer_from_context(query: str, similar_chunks: List[Dict]) -> str:
+def generate_answer_from_context(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]:
     """
-    Generate a concise, professional answer by synthesizing information from retrieved chunks.
-
-    Args:
-        query: User's question
-        similar_chunks: List of relevant chunks
-
-    Returns:
-        Synthesized answer based on context
+    Generate a concise, grounded answer by extracting the most relevant passage from retrieved chunks.
     """
     if not similar_chunks:
-        return "No relevant information found to answer the query."
+        return "No relevant information found to answer the query.", 0.0
 
-    # Extract and clean content from top chunks
     cleaned_chunks = []
     for chunk in similar_chunks[:5]:
-        content = ' '.join((chunk.get('content') or '').split())
-        if not content:
+        raw = (chunk.get('content') or '').strip()
+        if not raw:
             continue
         cleaned_chunks.append({
-            'content': content,
+            'content': raw,
             'filename': chunk.get('filename', 'Unknown'),
-            'similarity': float(chunk.get('similarity', 0.0))
+            'similarity': float(chunk.get('similarity', 0.0)),
+            'chunk_index': int(chunk.get('chunk_index', 0)),
         })
 
     if not cleaned_chunks:
-        return "No relevant information found to answer the query."
+        return "No relevant information found to answer the query.", 0.0
 
-    answer_text = synthesize_answer(query, cleaned_chunks)
+    answer_text, best_coverage = synthesize_answer(query, cleaned_chunks)
 
-    # Deduplicate sources while preserving highest similarity per document
     source_scores: Dict[str, float] = {}
     for chunk in cleaned_chunks:
         fname = chunk['filename']
@@ -89,42 +142,60 @@ def generate_answer_from_context(query: str, similar_chunks: List[Dict]) -> str:
         for fname, sim in list(source_scores.items())[:3]
     ]
 
-    if source_list:
-        return f"{answer_text}\n\nSources: {', '.join(source_list)}"
+    if source_list and "couldn't find relevant information" not in answer_text.lower():
+        return f"{answer_text}\n\nSources: {', '.join(source_list)}", best_coverage
 
-    return answer_text
+    return answer_text, best_coverage
 
 
-def synthesize_answer(query: str, chunks: List[Dict]) -> str:
+def synthesize_answer(query: str, chunks: List[Dict]) -> Tuple[str, float]:
     """
-    Synthesize a concise, professional answer from retrieved chunks.
-    Extracts key sentences using token overlap and vector similarity.
-
-    Args:
-        query: User's question
-        chunks: Cleaned and relevant chunks
-
-    Returns:
-        Synthesized answer
+    Synthesize a grounded, coherent answer from retrieved chunks.
     """
     if not chunks:
-        return "I couldn't find relevant information to answer your question."
+        return "I couldn't find relevant information to answer your question.", 0.0
 
+    summary_mode = _is_summary_query(query)
     all_query_tokens = _TOKEN_RE.findall((query or "").lower())
-    query_keywords = {tok for tok in all_query_tokens if tok not in _STOPWORDS}
+    query_keywords = [tok for tok in all_query_tokens if tok not in _STOPWORDS]
     if not query_keywords:
-        query_keywords = set(all_query_tokens)
+        query_keywords = all_query_tokens
+    query_stems = [_stem_token(tok) for tok in query_keywords]
 
-    scored_sentences = []
+    if summary_mode:
+        ordered = sorted(chunks, key=lambda c: (c.get('chunk_index', 0), -c.get('similarity', 0)))
+        summary_parts = []
+        seen = set()
+        total_len = 0
+        for chunk in ordered[:3]:
+            for unit in _extract_candidate_units(chunk['content']):
+                clean_u = ' '.join(unit.split()).strip()
+                norm = clean_u.lower().rstrip('.!?')
+                if len(clean_u) < 20 or norm in seen:
+                    continue
+                seen.add(norm)
+                if clean_u[-1] not in '.!?':
+                    clean_u += '.'
+                if summary_parts and total_len + len(clean_u) + 1 > 650:
+                    break
+                summary_parts.append(clean_u)
+                total_len += len(clean_u) + 1
+                if len(summary_parts) >= 4:
+                    break
+            if len(summary_parts) >= 4 or total_len >= 650:
+                break
+        if summary_parts:
+            return " ".join(summary_parts), 0.75
+
+    scored_units = []
     seen_normalized = set()
+    query_phrase = " ".join(query_keywords)
 
     for chunk_rank, chunk in enumerate(chunks):
         chunk_sim = float(chunk.get('similarity', 0.0))
-        raw_sentences = re.split(r'(?<=[.!?])\s+|\n+', chunk['content'])
-
-        for sentence in raw_sentences:
-            sentence = ' '.join(sentence.split()).strip()
-            if len(sentence) < 15:
+        for unit in _extract_candidate_units(chunk['content']):
+            sentence = ' '.join(unit.split()).strip()
+            if len(sentence) < 20:
                 continue
 
             norm_key = sentence.lower().rstrip('.!?')
@@ -135,33 +206,43 @@ def synthesize_answer(query: str, chunks: List[Dict]) -> str:
             sentence_tokens = set(_TOKEN_RE.findall(norm_key))
             if not sentence_tokens:
                 continue
+            sentence_stems = {_stem_token(t) for t in sentence_tokens}
 
-            exact_matches = len(query_keywords & sentence_tokens)
-            # Also allow prefix/stem overlap (e.g. "topic" <-> "topics")
+            exact_matches = sum(1 for qw in query_keywords if qw in sentence_tokens)
             stem_matches = sum(
-                1 for qw in query_keywords
-                if qw not in sentence_tokens and len(qw) >= 4 and any(
-                    st.startswith(qw[:4]) for st in sentence_tokens if len(st) >= 4
-                )
+                1 for qw, qs in zip(query_keywords, query_stems)
+                if qw not in sentence_tokens and qs in sentence_stems
             )
-            keyword_score = (exact_matches + 0.5 * stem_matches) / max(len(query_keywords), 1)
-            combined_score = keyword_score * 2.0 + chunk_sim - (chunk_rank * 0.03)
+            coverage = (exact_matches + 0.75 * stem_matches) / max(len(query_keywords), 1)
+            phrase_bonus = 0.35 if (len(query_keywords) >= 2 and query_phrase in norm_key) else 0.0
+            combined_score = coverage * 2.5 + phrase_bonus + chunk_sim - (chunk_rank * 0.04)
 
-            scored_sentences.append((sentence, combined_score, exact_matches))
+            scored_units.append((sentence, combined_score, coverage))
 
-    if not scored_sentences:
-        text = chunks[0]['content'][:500].strip()
+    if not scored_units:
+        text = ' '.join(chunks[0]['content'].split())[:500].strip()
         if text and text[-1] not in '.!?':
             text += '.'
-        return text
+        return text, 0.2
 
-    scored_sentences.sort(key=lambda item: item[1], reverse=True)
+    scored_units.sort(key=lambda item: item[1], reverse=True)
+    best_coverage = scored_units[0][2]
+
+    # Reject completely unrelated units when no query keywords matched
+    if not summary_mode and best_coverage == 0.0 and float(chunks[0].get('similarity', 0.0)) < 0.35:
+        return (
+            "I couldn't find relevant information matching your question in the uploaded documents.",
+            0.0,
+        )
 
     answer_sentences = []
     total_len = 0
-    max_len = 650
+    max_len = 700
+    min_required = best_coverage * 0.45 if best_coverage > 0 else 0.0
 
-    for sentence, _, _ in scored_sentences:
+    for sentence, _, cov in scored_units:
+        if answer_sentences and cov < min_required:
+            continue
         if sentence[-1] not in '.!?':
             sentence += '.'
         if answer_sentences and total_len + len(sentence) + 1 > max_len:
@@ -171,7 +252,7 @@ def synthesize_answer(query: str, chunks: List[Dict]) -> str:
         if len(answer_sentences) >= 3:
             break
 
-    return " ".join(answer_sentences)
+    return " ".join(answer_sentences), min(best_coverage, 1.0)
 
 
 

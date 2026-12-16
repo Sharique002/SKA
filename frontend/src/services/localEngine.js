@@ -9,13 +9,41 @@ const EMBEDDING_DIM = 384
 const ALLOWED_EXTENSIONS = new Set(['txt', 'md', 'pdf', 'docx', 'doc'])
 
 const STOPWORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'by', 'can', 'could',
+  'a', 'about', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'by', 'can', 'could',
   'did', 'do', 'does', 'for', 'from', 'had', 'has', 'have', 'how', 'i',
-  'in', 'is', 'it', 'its', 'may', 'might', 'of', 'on', 'or', 'shall',
-  'should', 'that', 'the', 'their', 'there', 'these', 'they', 'this',
+  'in', 'is', 'it', 'its', 'may', 'me', 'might', 'of', 'on', 'or', 'please', 'shall',
+  'should', 'tell', 'that', 'the', 'their', 'there', 'these', 'they', 'this',
   'those', 'to', 'was', 'were', 'what', 'when', 'where', 'which', 'who',
   'whom', 'why', 'will', 'with', 'would', 'you', 'your',
 ])
+
+function stemToken(token) {
+  if (!token || token.length <= 4) return token
+  const suffixes = ['ation', 'tions', 'ments', 'ment', 'ing', 'ies', 'ied', 'ed', 'es', 'ly', 's']
+  for (const suffix of suffixes) {
+    if (token.endsWith(suffix) && token.length - suffix.length >= 3) {
+      if (suffix === 'ies' || suffix === 'ied') return `${token.slice(0, -3)}y`
+      return token.slice(0, -suffix.length)
+    }
+  }
+  return token
+}
+
+function extractKeywords(text) {
+  const tokens = (text || '').toLowerCase().match(/[a-z0-9]+/g) || []
+  const filtered = tokens.filter((t) => !STOPWORDS.has(t))
+  return filtered.length > 0 ? filtered : tokens
+}
+
+function isSummaryQuery(query) {
+  const q = (query || '').toLowerCase()
+  const patterns = [
+    'summar', 'overview', 'main topic', 'key point', 'what is this',
+    'what is the document', 'about this', 'main idea', 'main conclusion',
+    'table of contents', 'outline',
+  ]
+  return patterns.some((p) => q.includes(p))
+}
 
 function createHttpError(status, message) {
   const err = new Error(message)
@@ -254,34 +282,141 @@ function decodePdfHexString(hex) {
   return new TextDecoder('latin1').decode(bytes)
 }
 
-function extractPdfOperatorsText(content) {
+let pdfJsLoaderPromise = null
+
+function loadPdfJs() {
+  if (typeof window === 'undefined') return Promise.resolve(null)
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib)
+  if (pdfJsLoaderPromise) return pdfJsLoaderPromise
+
+  pdfJsLoaderPromise = new Promise((resolve) => {
+    const script = document.createElement('script')
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js'
+    script.async = true
+    const timer = setTimeout(() => resolve(null), 8000)
+
+    script.onload = () => {
+      clearTimeout(timer)
+      const lib = window.pdfjsLib
+      if (lib) {
+        lib.GlobalWorkerOptions.workerSrc =
+          'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'
+        resolve(lib)
+      } else {
+        resolve(null)
+      }
+    }
+    script.onerror = () => {
+      clearTimeout(timer)
+      resolve(null)
+    }
+    document.head.appendChild(script)
+  })
+
+  return pdfJsLoaderPromise
+}
+
+function parseToUnicodeCMap(cmapText) {
+  const map = new Map()
+  if (!cmapText || (!cmapText.includes('beginbfchar') && !cmapText.includes('beginbfrange'))) {
+    return map
+  }
+
+  const bfcharBlocks = cmapText.match(/beginbfchar[\s\S]*?endbfchar/g) || []
+  for (const block of bfcharBlocks) {
+    const pairRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g
+    let m
+    while ((m = pairRe.exec(block)) !== null) {
+      map.set(m[1].toUpperCase(), decodePdfHexString(m[2]))
+    }
+  }
+
+  const bfrangeBlocks = cmapText.match(/beginbfrange[\s\S]*?endbfrange/g) || []
+  for (const block of bfrangeBlocks) {
+    const rangeRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g
+    let m
+    while ((m = rangeRe.exec(block)) !== null) {
+      const startCode = parseInt(m[1], 16)
+      const endCode = parseInt(m[2], 16)
+      let destCode = parseInt(m[3], 16)
+      const hexLen = m[1].length
+      for (let code = startCode; code <= endCode && code - startCode < 512; code++) {
+        const key = code.toString(16).toUpperCase().padStart(hexLen, '0')
+        map.set(key, String.fromCodePoint(destCode++))
+      }
+    }
+  }
+
+  return map
+}
+
+function decodeHexWithCMap(hex, cmap) {
+  const cleaned = hex.replace(/\s+/g, '').toUpperCase()
+  if (!cleaned) return ''
+  if (cmap && cmap.size > 0) {
+    for (const width of [4, 2]) {
+      if (cleaned.length % width === 0) {
+        let out = ''
+        let hits = 0
+        for (let i = 0; i < cleaned.length; i += width) {
+          const code = cleaned.slice(i, i + width)
+          if (cmap.has(code)) {
+            out += cmap.get(code)
+            hits++
+          } else {
+            out += decodePdfHexString(code)
+          }
+        }
+        if (hits > 0) return out
+      }
+    }
+  }
+  return decodePdfHexString(cleaned)
+}
+
+function extractPdfOperatorsText(content, cmap = null) {
   const parts = []
   const btBlocks = content.match(/BT[\s\S]*?ET/g) || [content]
 
   for (const block of btBlocks) {
-    // Match TJ arrays [(...) -20 (...)] TJ or Tj (...) Tj
-    const tjArrayRegex = /\[((?:[^[\]]|\n)*?)\]\s*TJ/g
+    const opRegex =
+      /\[((?:[^[\]]|\n)*?)\]\s*TJ|\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]+)>\s*(?:Tj|'|")|\b(?:T\*|Td|TD)\b/g
     let match
     let matchedAny = false
 
-    while ((match = tjArrayRegex.exec(block)) !== null) {
-      matchedAny = true
-      const inner = match[1]
-      const tokenRegex = /\(((?:\\.|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>/g
-      let tMatch
-      let line = ''
-      while ((tMatch = tokenRegex.exec(inner)) !== null) {
-        if (tMatch[1] !== undefined) line += decodePdfLiteralString(tMatch[1])
-        else if (tMatch[2] !== undefined) line += decodePdfHexString(tMatch[2])
+    while ((match = opRegex.exec(block)) !== null) {
+      if (match[1] !== undefined) {
+        matchedAny = true
+        const inner = match[1]
+        const tokenRegex = /\(((?:\\.|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g
+        let tMatch
+        let line = ''
+        while ((tMatch = tokenRegex.exec(inner)) !== null) {
+          if (tMatch[1] !== undefined) {
+            line += decodePdfLiteralString(tMatch[1])
+          } else if (tMatch[2] !== undefined) {
+            line += decodeHexWithCMap(tMatch[2], cmap)
+          } else if (tMatch[3] !== undefined) {
+            const kerning = parseFloat(tMatch[3])
+            if (kerning <= -120 && line && !line.endsWith(' ')) {
+              line += ' '
+            }
+          }
+        }
+        if (line.trim()) parts.push(line)
+      } else if (match[2] !== undefined) {
+        matchedAny = true
+        const text = decodePdfLiteralString(match[2])
+        if (text.trim()) parts.push(text)
+      } else if (match[3] !== undefined) {
+        matchedAny = true
+        const text = decodeHexWithCMap(match[3], cmap)
+        if (text.trim()) parts.push(text)
+      } else {
+        if (parts.length > 0 && parts[parts.length - 1] !== '\n') {
+          parts.push('\n')
+        }
       }
-      if (line.trim()) parts.push(line)
-    }
-
-    const tjRegex = /\(((?:\\.|[^\\()])*)\)\s*(?:Tj|'|")|<([0-9A-Fa-f\s]+)>\s*(?:Tj|'|")/g
-    while ((match = tjRegex.exec(block)) !== null) {
-      matchedAny = true
-      const text = match[1] !== undefined ? decodePdfLiteralString(match[1]) : decodePdfHexString(match[2])
-      if (text.trim()) parts.push(text)
     }
 
     if (matchedAny) {
@@ -289,19 +424,91 @@ function extractPdfOperatorsText(content) {
     }
   }
 
-  return parts.join(' ').replace(/ *\n */g, '\n').trim()
+  return parts.join(' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+async function extractWithPdfJs(bytes) {
+  const pdfjsLib = await loadPdfJs()
+  if (!pdfjsLib) return null
+
+  const loadingTask = pdfjsLib.getDocument({ data: bytes })
+  const pdf = await loadingTask.promise
+  const pagesText = []
+
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    const page = await pdf.getPage(pageNum)
+    const content = await page.getTextContent()
+    const items = content.items || []
+    if (items.length === 0) continue
+
+    const lines = []
+    let currentLine = []
+    let lastY = null
+    let lastXEnd = null
+
+    for (const item of items) {
+      const str = item.str || ''
+      if (!str && !item.hasEOL) continue
+      const y = item.transform ? item.transform[5] : 0
+      const x = item.transform ? item.transform[4] : 0
+      const width = item.width || 0
+
+      if (lastY !== null && Math.abs(y - lastY) > 4) {
+        const lineStr = currentLine.join('').replace(/\s+/g, ' ').trim()
+        if (lineStr) lines.push(lineStr)
+        currentLine = []
+        lastXEnd = null
+      } else if (lastXEnd !== null && x - lastXEnd > 2 && currentLine.length > 0) {
+        const prev = currentLine[currentLine.length - 1]
+        if (prev && !prev.endsWith(' ') && !str.startsWith(' ')) {
+          currentLine.push(' ')
+        }
+      }
+
+      if (str) currentLine.push(str)
+      lastY = y
+      lastXEnd = x + width
+
+      if (item.hasEOL) {
+        const lineStr = currentLine.join('').replace(/\s+/g, ' ').trim()
+        if (lineStr) lines.push(lineStr)
+        currentLine = []
+        lastY = null
+        lastXEnd = null
+      }
+    }
+
+    if (currentLine.length > 0) {
+      const lineStr = currentLine.join('').replace(/\s+/g, ' ').trim()
+      if (lineStr) lines.push(lineStr)
+    }
+
+    if (lines.length > 0) {
+      pagesText.push(lines.join('\n'))
+    }
+  }
+
+  return pagesText.join('\n\n').trim()
 }
 
 async function extractFromPdfBytes(bytes) {
+  try {
+    const pdfJsText = await extractWithPdfJs(bytes)
+    if (pdfJsText && pdfJsText.trim().length > 0) {
+      return pdfJsText
+    }
+  } catch (err) {
+    console.warn('[PDF.js fallback]', err)
+  }
+
   const latin1 = new TextDecoder('latin1').decode(bytes)
-  const extracted = []
+  const decompressedStreams = []
   let pos = 0
 
   while (pos < latin1.length) {
     const streamIdx = latin1.indexOf('stream', pos)
     if (streamIdx === -1) break
 
-    // Inspect preceding object dictionary
     const dictStart = Math.max(0, streamIdx - 600)
     const dictText = latin1.slice(dictStart, streamIdx)
 
@@ -336,17 +543,33 @@ async function extractFromPdfBytes(bytes) {
       streamText = latin1.slice(dataStart, dataEnd)
     }
 
-    if (streamText && /BT[\s\S]*?ET|\)\s*Tj|\]\s*TJ/.test(streamText)) {
-      const text = extractPdfOperatorsText(streamText)
-      if (text) extracted.push(text)
+    if (streamText) {
+      decompressedStreams.push(streamText)
     }
 
     pos = endStreamIdx + 9
   }
 
-  // Fallback for uncompressed PDFs without standard stream boundaries
+  const combinedCMap = new Map()
+  for (const s of decompressedStreams) {
+    if (s.includes('beginbfchar') || s.includes('beginbfrange')) {
+      const m = parseToUnicodeCMap(s)
+      for (const [k, v] of m.entries()) {
+        combinedCMap.set(k, v)
+      }
+    }
+  }
+
+  const extracted = []
+  for (const s of decompressedStreams) {
+    if (/BT[\s\S]*?ET|\)\s*Tj|\]\s*TJ/.test(s)) {
+      const text = extractPdfOperatorsText(s, combinedCMap)
+      if (text) extracted.push(text)
+    }
+  }
+
   if (extracted.length === 0) {
-    const fallback = extractPdfOperatorsText(latin1)
+    const fallback = extractPdfOperatorsText(latin1, combinedCMap)
     if (fallback) extracted.push(fallback)
   }
 
@@ -616,25 +839,101 @@ function squaredL2Distance(a, b) {
 
 // --- RAG Synthesis ---
 
-function synthesizeAnswer(query, chunks) {
-  if (!chunks || chunks.length === 0) {
-    return "I couldn't find relevant information to answer your question."
+function normalizeChunkText(text) {
+  return (text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/(?<![.!?:;])\n(?=[a-z0-9(\[])/g, ' ')
+    .replace(/[^\S\n]+/g, ' ')
+    .trim()
+}
+
+function extractCandidateUnits(content) {
+  const normalized = normalizeChunkText(content)
+  const blocks = normalized
+    .split(/\n+/)
+    .map((b) => b.trim())
+    .filter(Boolean)
+
+  const units = []
+  let i = 0
+  while (i < blocks.length) {
+    const block = blocks[i]
+    const isHeading =
+      block.length < 85 && !/[.!?]$/.test(block) && i + 1 < blocks.length
+    if (isHeading) {
+      const combined = block.endsWith(':')
+        ? `${block} ${blocks[i + 1]}`
+        : `${block}: ${blocks[i + 1]}`
+      units.push(combined)
+      i += 2
+      continue
+    }
+
+    const sentences = block.split(/(?<=[.!?])\s+/)
+    for (let idx = 0; idx < sentences.length; idx++) {
+      const s = sentences[idx].trim()
+      if (!s) continue
+      if (s.length < 65 && idx + 1 < sentences.length) {
+        units.push(`${s} ${sentences[idx + 1].trim()}`)
+      } else {
+        units.push(s)
+      }
+    }
+    i++
   }
 
-  const allQueryTokens = (query || '').toLowerCase().match(/[a-z0-9]+/g) || []
-  let queryKeywords = new Set(allQueryTokens.filter((t) => !STOPWORDS.has(t)))
-  if (queryKeywords.size === 0) queryKeywords = new Set(allQueryTokens)
+  return units
+}
 
-  const scoredSentences = []
+function synthesizeAnswer(query, chunks) {
+  if (!chunks || chunks.length === 0) {
+    return {
+      answer: "I couldn't find relevant information to answer your question.",
+      coverage: 0,
+    }
+  }
+
+  const summaryMode = isSummaryQuery(query)
+  const queryKeywords = extractKeywords(query)
+  const queryStems = queryKeywords.map(stemToken)
+
+  if (summaryMode) {
+    const ordered = [...chunks].sort(
+      (a, b) => (a.chunk_index || 0) - (b.chunk_index || 0) || (b.similarity || 0) - (a.similarity || 0)
+    )
+    const summaryParts = []
+    const seen = new Set()
+    let totalLen = 0
+
+    for (const chunk of ordered.slice(0, 3)) {
+      for (const unit of extractCandidateUnits(chunk.content)) {
+        let cleanU = unit.replace(/\s+/g, ' ').trim()
+        const norm = cleanU.toLowerCase().replace(/[.!?]+$/, '')
+        if (cleanU.length < 20 || seen.has(norm)) continue
+        seen.add(norm)
+        if (!/[.!?]$/.test(cleanU)) cleanU += '.'
+        if (summaryParts.length > 0 && totalLen + cleanU.length + 1 > 650) break
+        summaryParts.push(cleanU)
+        totalLen += cleanU.length + 1
+        if (summaryParts.length >= 4) break
+      }
+      if (summaryParts.length >= 4 || totalLen >= 650) break
+    }
+    if (summaryParts.length > 0) {
+      return { answer: summaryParts.join(' '), coverage: 0.75 }
+    }
+  }
+
+  const scoredUnits = []
   const seen = new Set()
+  const queryPhrase = queryKeywords.join(' ')
 
   chunks.forEach((chunk, chunkRank) => {
     const chunkSim = Number(chunk.similarity || 0)
-    const rawSentences = (chunk.content || '').split(/(?<=[.!?])\s+|\n+/)
-
-    for (const raw of rawSentences) {
-      const sentence = raw.replace(/\s+/g, ' ').trim()
-      if (sentence.length < 15) continue
+    for (const unit of extractCandidateUnits(chunk.content)) {
+      const sentence = unit.replace(/\s+/g, ' ').trim()
+      if (sentence.length < 20) continue
 
       const normKey = sentence.toLowerCase().replace(/[.!?]+$/, '')
       if (seen.has(normKey)) continue
@@ -642,41 +941,52 @@ function synthesizeAnswer(query, chunks) {
 
       const sentenceTokens = new Set(normKey.match(/[a-z0-9]+/g) || [])
       if (sentenceTokens.size === 0) continue
+      const sentenceStems = new Set(Array.from(sentenceTokens).map(stemToken))
 
       let exactMatches = 0
       let stemMatches = 0
-      for (const qw of queryKeywords) {
+      queryKeywords.forEach((qw, idx) => {
         if (sentenceTokens.has(qw)) {
           exactMatches++
-        } else if (qw.length >= 4) {
-          const prefix = qw.slice(0, 4)
-          for (const st of sentenceTokens) {
-            if (st.length >= 4 && st.startsWith(prefix)) {
-              stemMatches++
-              break
-            }
-          }
+        } else if (sentenceStems.has(queryStems[idx])) {
+          stemMatches++
         }
-      }
+      })
 
-      const keywordScore = (exactMatches + 0.5 * stemMatches) / Math.max(queryKeywords.size, 1)
-      const combinedScore = keywordScore * 2.0 + chunkSim - chunkRank * 0.03
-      scoredSentences.push({ sentence, combinedScore })
+      const coverage = (exactMatches + 0.75 * stemMatches) / Math.max(queryKeywords.length, 1)
+      const phraseBonus =
+        queryKeywords.length >= 2 && normKey.includes(queryPhrase) ? 0.35 : 0
+      const combinedScore = coverage * 2.5 + phraseBonus + chunkSim - chunkRank * 0.04
+      scoredUnits.push({ sentence, combinedScore, coverage })
     }
   })
 
-  if (scoredSentences.length === 0) {
-    const fallback = (chunks[0].content || '').slice(0, 500).trim()
-    return fallback && !/[.!?]$/.test(fallback) ? `${fallback}.` : fallback
+  if (scoredUnits.length === 0) {
+    const fallback = (chunks[0].content || '').replace(/\s+/g, ' ').slice(0, 500).trim()
+    return {
+      answer: fallback && !/[.!?]$/.test(fallback) ? `${fallback}.` : fallback,
+      coverage: 0.2,
+    }
   }
 
-  scoredSentences.sort((a, b) => b.combinedScore - a.combinedScore)
+  scoredUnits.sort((a, b) => b.combinedScore - a.combinedScore)
+  const bestCoverage = scoredUnits[0].coverage
+
+  if (!summaryMode && bestCoverage === 0 && Number(chunks[0].similarity || 0) < 0.35) {
+    return {
+      answer:
+        "I couldn't find relevant information matching your question in the uploaded documents.",
+      coverage: 0,
+    }
+  }
 
   const answerSentences = []
   let totalLen = 0
-  const maxLen = 650
+  const maxLen = 700
+  const minRequired = bestCoverage > 0 ? bestCoverage * 0.45 : 0
 
-  for (const item of scoredSentences) {
+  for (const item of scoredUnits) {
+    if (answerSentences.length > 0 && item.coverage < minRequired) continue
     let s = item.sentence
     if (!/[.!?]$/.test(s)) s += '.'
     if (answerSentences.length > 0 && totalLen + s.length + 1 > maxLen) break
@@ -685,7 +995,10 @@ function synthesizeAnswer(query, chunks) {
     if (answerSentences.length >= 3) break
   }
 
-  return answerSentences.join(' ')
+  return {
+    answer: answerSentences.join(' '),
+    coverage: Math.min(bestCoverage, 1.0),
+  }
 }
 
 // --- Public API Mirrors ---
@@ -866,11 +1179,79 @@ export async function localQueryKnowledge(query, topK = 5, filterDocs = null) {
     }
   }
 
+  const summaryMode = isSummaryQuery(trimmed)
+  const qKeywords = extractKeywords(trimmed)
+  const qStems = qKeywords.map(stemToken)
+  const qClean = qKeywords.join(' ')
   const queryVec = embedText(trimmed)
-  const scored = candidates.map((c) => {
+
+  const chunkTokenSets = []
+  const chunkStemLists = []
+  const df = new Map()
+  for (const s of new Set(qStems)) df.set(s, 0)
+
+  for (const c of candidates) {
+    const toks = (c.content || '').toLowerCase().match(/[a-z0-9]+/g) || []
+    const stems = toks.map(stemToken)
+    const stemSet = new Set(stems)
+    chunkTokenSets.push(new Set(toks))
+    chunkStemLists.push(stems)
+    for (const s of df.keys()) {
+      if (stemSet.has(s)) df.set(s, df.get(s) + 1)
+    }
+  }
+
+  const nDocs = candidates.length
+  const avgLen = chunkStemLists.reduce((acc, s) => acc + s.length, 0) / Math.max(nDocs, 1)
+  let maxIdfSum = 0
+  for (const s of new Set(qStems)) {
+    const freq = df.get(s) || 0
+    maxIdfSum += Math.log((nDocs - freq + 0.5) / (freq + 0.5) + 1.0)
+  }
+  if (maxIdfSum === 0) maxIdfSum = 1.0
+
+  const scored = candidates.map((c, idx) => {
     const chunkVec = new Float32Array(c.embedding)
     const dist = squaredL2Distance(queryVec, chunkVec)
-    const similarity = 1.0 / (1.0 + dist)
+    const vecSim = 1.0 / (1.0 + dist)
+    const cosSim = Math.max(0.0, 1.0 - dist / 2.0)
+
+    const tokSet = chunkTokenSets[idx]
+    const stems = chunkStemLists[idx]
+    const docLen = Math.max(stems.length, 1)
+    const stemCounts = new Map()
+    for (const st of stems) {
+      stemCounts.set(st, (stemCounts.get(st) || 0) + 1)
+    }
+
+    let bm25 = 0
+    let matchedStems = 0
+    qKeywords.forEach((kw, kIdx) => {
+      const st = qStems[kIdx]
+      const tf = stemCounts.get(st) || 0
+      if (tf > 0) {
+        matchedStems++
+        const freq = df.get(st) || 0
+        const idf = Math.log((nDocs - freq + 0.5) / (freq + 0.5) + 1.0)
+        const denom = tf + 1.5 * (1.0 - 0.5 + 0.5 * (docLen / Math.max(avgLen, 1.0)))
+        bm25 += idf * ((tf * 2.5) / denom)
+        if (tokSet.has(kw)) bm25 += 0.25 * idf
+      }
+    })
+
+    const normLexical = qStems.length > 0 ? Math.min(1.0, bm25 / (maxIdfSum * 1.6)) : 0
+    const coverage = qStems.length > 0 ? matchedStems / qStems.length : 0
+    const contentLower = (c.content || '').toLowerCase()
+    const phraseBonus = qKeywords.length >= 2 && contentLower.includes(qClean) ? 0.2 : 0
+
+    let similarity
+    if (summaryMode) {
+      const introBonus = c.chunk_index === 0 ? 0.35 : c.chunk_index === 1 ? 0.18 : 0
+      similarity = Math.min(0.99, 0.45 * vecSim + 0.35 * normLexical + introBonus + phraseBonus)
+    } else {
+      similarity = Math.min(0.99, 0.55 * normLexical + 0.25 * coverage + 0.25 * cosSim + phraseBonus)
+    }
+
     return {
       chunk_id: c.chunk_id,
       document_id: c.document_id,
@@ -878,18 +1259,35 @@ export async function localQueryKnowledge(query, topK = 5, filterDocs = null) {
       content: c.content,
       chunk_index: c.chunk_index,
       similarity,
+      lexical_coverage: coverage,
+      cos_sim: cosSim,
     }
   })
 
   scored.sort((a, b) => b.similarity - a.similarity)
+
+  if (!summaryMode && scored.length > 0 && scored[0].lexical_coverage === 0 && scored[0].cos_sim < 0.15) {
+    return {
+      status: 200,
+      data: {
+        answer:
+          'I could not find relevant information matching your question in the uploaded documents.',
+        sources: [],
+        confidence: 0.0,
+        processing_time: (performance.now() - started) / 1000,
+        num_sources: 0,
+      },
+    }
+  }
+
   const topChunks = scored.slice(0, Math.max(1, Math.min(topK, 50)))
 
   const cleanedChunks = topChunks.slice(0, 5).map((c) => ({
     ...c,
-    content: c.content.replace(/\s+/g, ' ').trim(),
+    content: (c.content || '').trim(),
   }))
 
-  const answerText = synthesizeAnswer(trimmed, cleanedChunks)
+  const { answer: answerText, coverage: bestCoverage } = synthesizeAnswer(trimmed, cleanedChunks)
   const sourceScores = new Map()
   for (const chunk of cleanedChunks) {
     const prev = sourceScores.get(chunk.filename)
@@ -902,23 +1300,30 @@ export async function localQueryKnowledge(query, topK = 5, filterDocs = null) {
     .map(([name, sim]) => `${name} (${Math.round(sim * 100)}%)`)
     .join(', ')
 
-  const answer = sourceSummary ? `${answerText}\n\nSources: ${sourceSummary}` : answerText
-  const avgSim = topChunks.reduce((acc, c) => acc + c.similarity, 0) / topChunks.length
-  const confidence = Math.min(avgSim * 1.2, 1.0)
+  const noMatch = answerText.toLowerCase().includes("couldn't find relevant information")
+  const answer = !noMatch && sourceSummary ? `${answerText}\n\nSources: ${sourceSummary}` : answerText
+  const topSim = topChunks[0]?.similarity || 0
+  const confidence = summaryMode
+    ? Math.min(Math.max(topSim * 1.1, 0.55), 0.95)
+    : noMatch
+    ? 0.0
+    : Math.min(Math.max(0.6 * bestCoverage + 0.4 * topSim, 0), 0.98)
 
   return {
     status: 200,
     data: {
       answer,
-      sources: topChunks.map((c) => ({
-        document_id: c.document_id,
-        filename: c.filename,
-        content: c.content.length > 300 ? `${c.content.slice(0, 300)}...` : c.content,
-        similarity: c.similarity,
-      })),
+      sources: noMatch
+        ? []
+        : topChunks.map((c) => ({
+            document_id: c.document_id,
+            filename: c.filename,
+            content: c.content.length > 300 ? `${c.content.slice(0, 300)}...` : c.content,
+            similarity: c.similarity,
+          })),
       confidence,
       processing_time: (performance.now() - started) / 1000,
-      num_sources: topChunks.length,
+      num_sources: noMatch ? 0 : topChunks.length,
     },
   }
 }

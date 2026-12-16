@@ -105,6 +105,16 @@ class SKABackendTestCase(unittest.TestCase):
         self.assertIn("December 12, 2026", query_data["answer"])
         self.assertGreater(len(query_data["sources"]), 0)
 
+        # Unrelated query should not return bogus irrelevant chunks
+        unrelated_resp = self.client.post(
+            "/api/query/",
+            json={"query": "What is the capital of Mars and quantum banana recipe?", "top_k": 3},
+        )
+        self.assertEqual(unrelated_resp.status_code, 200)
+        unrelated_data = unrelated_resp.get_json()
+        self.assertEqual(unrelated_data["confidence"], 0.0)
+        self.assertEqual(unrelated_data["sources"], [])
+
         # Keyword search
         search_resp = self.client.post(
             "/api/query/search",
