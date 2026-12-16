@@ -7,15 +7,16 @@ import Upload from './pages/Upload'
 import Query from './pages/Query'
 import Documents from './pages/Documents'
 import Statistics from './pages/Statistics'
-import api from './services/api'
+import { getHealth, isBrowserMode } from './services/api'
 
 function App() {
   const [backendOnline, setBackendOnline] = useState(false)
   const [loading, setLoading] = useState(true)
+  const browserMode = isBrowserMode()
 
   const checkBackendHealth = async () => {
     try {
-      const response = await api.get('/health')
+      const response = await getHealth()
       setBackendOnline(response.status === 200)
     } catch (error) {
       setBackendOnline(false)
@@ -49,7 +50,7 @@ function App() {
 
   return (
     <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <Layout backendOnline={backendOnline} onRetryHealth={checkBackendHealth}>
+      <Layout backendOnline={backendOnline} browserMode={browserMode} onRetryHealth={checkBackendHealth}>
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/upload" element={<Upload />} />

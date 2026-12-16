@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Menu, X, Home, Upload, Search, FileText, BarChart3, AlertCircle, CheckCircle, BrainCircuit } from 'lucide-react'
 
-function Layout({ children, backendOnline, onRetryHealth }) {
+function Layout({ children, backendOnline, browserMode = false, onRetryHealth }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const location = useLocation()
 
@@ -70,7 +70,7 @@ function Layout({ children, backendOnline, onRetryHealth }) {
             {backendOnline ? (
               <>
                 <CheckCircle size={18} />
-                <span className="text-sm">Backend online</span>
+                <span className="text-sm">{browserMode ? 'Browser engine online' : 'Backend online'}</span>
               </>
             ) : (
               <>
