@@ -56,6 +56,7 @@ function App() {
           <Route path="/query" element={<Query />} />
           <Route path="/documents" element={<Documents />} />
           <Route path="/statistics" element={<Statistics />} />
+          <Route path="*" element={<Home />} />
         </Routes>
       </Layout>
     </Router>

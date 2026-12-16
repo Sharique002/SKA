@@ -5,6 +5,7 @@ Embeddings stored in SQLite, index kept in memory
 """
 import numpy as np
 import sqlite3
+import threading
 from typing import List, Optional, Dict
 
 try:
@@ -15,6 +16,7 @@ except ImportError:
 
 _index = None
 _index_to_chunk_id = {}
+_lock = threading.RLock()
 
 
 def _refresh_stale_embeddings(cursor, conn):
@@ -75,54 +77,63 @@ def initialize_index(db_path: str, dimension: int = 384, refresh_stale: bool = T
     if faiss is None:
         raise Exception("FAISS not installed")
 
-    try:
-        dimension = int(dimension)
-        _index = faiss.IndexFlatL2(dimension)
-        _index_to_chunk_id = {}
-
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-
+    with _lock:
         try:
-            backend_id = None
-            if refresh_stale:
-                backend_id, dimension = _refresh_stale_embeddings(cursor, conn)
-                _index = faiss.IndexFlatL2(int(dimension))
+            dimension = int(dimension)
+            _index = faiss.IndexFlatL2(dimension)
+            _index_to_chunk_id = {}
 
-            if backend_id:
-                cursor.execute('''
-                    SELECT chunk_id, embedding
-                    FROM chunks
-                    WHERE embedding IS NOT NULL
-                      AND embedding_backend = ?
-                      AND embedding_dim = ?
-                ''', (backend_id, int(dimension)))
-            else:
-                cursor.execute('SELECT chunk_id, embedding FROM chunks WHERE embedding IS NOT NULL')
-            rows = cursor.fetchall()
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
 
-            if rows:
-                embeddings_list = []
-                for idx, (chunk_id, emb_blob) in enumerate(rows):
-                    emb_array = np.frombuffer(emb_blob, dtype=np.float32)
-                    embeddings_list.append(emb_array)
-                    _index_to_chunk_id[idx] = chunk_id
+            try:
+                backend_id = None
+                if refresh_stale:
+                    backend_id, dimension = _refresh_stale_embeddings(cursor, conn)
+                    _index = faiss.IndexFlatL2(int(dimension))
 
-                if embeddings_list:
-                    embeddings_array = np.array(embeddings_list, dtype=np.float32)
-                    embeddings_array = np.ascontiguousarray(embeddings_array)
-                    _index.add(embeddings_array)
-                    print(f"[INFO] Loaded {len(embeddings_list)} embeddings into index")
+                if backend_id:
+                    cursor.execute('''
+                        SELECT chunk_id, embedding
+                        FROM chunks
+                        WHERE embedding IS NOT NULL
+                          AND embedding_backend = ?
+                          AND embedding_dim = ?
+                        ORDER BY document_id, chunk_index
+                    ''', (backend_id, int(dimension)))
+                else:
+                    cursor.execute('''
+                        SELECT chunk_id, embedding
+                        FROM chunks
+                        WHERE embedding IS NOT NULL
+                        ORDER BY document_id, chunk_index
+                    ''')
+                rows = cursor.fetchall()
+
+                if rows:
+                    embeddings_list = []
+                    for chunk_id, emb_blob in rows:
+                        emb_array = np.frombuffer(emb_blob, dtype=np.float32)
+                        if len(emb_array) != int(dimension):
+                            continue
+                        _index_to_chunk_id[len(embeddings_list)] = chunk_id
+                        embeddings_list.append(emb_array)
+
+                    if embeddings_list:
+                        embeddings_array = np.array(embeddings_list, dtype=np.float32)
+                        embeddings_array = np.ascontiguousarray(embeddings_array)
+                        _index.add(embeddings_array)
+                        print(f"[INFO] Loaded {len(embeddings_list)} embeddings into index")
+            except Exception as e:
+                print(f"[WARN] Could not load embeddings from database: {e}")
+            finally:
+                conn.close()
+
+            print("[INFO] Index initialized successfully")
+
         except Exception as e:
-            print(f"[WARN] Could not load embeddings from database: {e}")
-        finally:
-            conn.close()
-
-        print("[INFO] Index initialized successfully")
-
-    except Exception as e:
-        print(f"[ERROR] Failed to initialize index: {e}")
-        raise
+            print(f"[ERROR] Failed to initialize index: {e}")
+            raise
 
 
 def store_embeddings(chunk_ids: List[str], embeddings: List[np.ndarray],
@@ -133,78 +144,72 @@ def store_embeddings(chunk_ids: List[str], embeddings: List[np.ndarray],
     if faiss is None:
         raise Exception("FAISS not installed")
 
-    try:
-        if not chunk_ids or not embeddings or not chunks:
-            raise ValueError("Empty inputs")
-
-        if len(chunk_ids) != len(embeddings) or len(embeddings) != len(chunks):
-            raise ValueError("Length mismatch")
-
-        embedding_dim = None
-        for i, emb in enumerate(embeddings):
-            if not isinstance(emb, np.ndarray):
-                raise TypeError(f"Embedding {i} is not numpy array")
-            if emb.ndim != 1:
-                raise ValueError(f"Embedding {i} is not 1D")
-            if embedding_dim is None:
-                embedding_dim = int(len(emb))
-            elif len(emb) != embedding_dim:
-                raise ValueError(f"Dimension mismatch at {i}")
-
+    with _lock:
         try:
+            if not chunk_ids or not embeddings or not chunks:
+                raise ValueError("Empty inputs")
+
+            if len(chunk_ids) != len(embeddings) or len(embeddings) != len(chunks):
+                raise ValueError("Length mismatch")
+
+            embedding_dim = None
+            for i, emb in enumerate(embeddings):
+                if not isinstance(emb, np.ndarray):
+                    raise TypeError(f"Embedding {i} is not numpy array")
+                if emb.ndim != 1:
+                    raise ValueError(f"Embedding {i} is not 1D")
+                if embedding_dim is None:
+                    embedding_dim = int(len(emb))
+                elif len(emb) != embedding_dim:
+                    raise ValueError(f"Dimension mismatch at {i}")
+
             if _index is None:
-                print(f"[DEBUG] Creating new FAISS index with dimension {embedding_dim}")
-                _index = faiss.IndexFlatL2(int(embedding_dim))
-                _index_to_chunk_id.clear()
-                print(f"[DEBUG] Index created successfully with dimension {embedding_dim}")
+                initialize_index(db_path, embedding_dim)
 
-            if _index.ntotal > 0 and _index.d != embedding_dim:
+            if _index.d != embedding_dim:
                 raise ValueError(f"Index dimension {_index.d} != embedding dimension {embedding_dim}")
+
+            embeddings_list = []
+            for e in embeddings:
+                arr = e.astype(np.float32, copy=False)
+                embeddings_list.append(np.ascontiguousarray(arr))
+
+            embeddings_array = np.array(embeddings_list, dtype=np.float32)
+            embeddings_array = np.ascontiguousarray(embeddings_array)
+
+            print(f"[INFO] Adding {len(embeddings_array)} embeddings to index")
+
+            start_idx = _index.ntotal
+            _index.add(embeddings_array)
+
+            for i, chunk_id in enumerate(chunk_ids):
+                _index_to_chunk_id[start_idx + i] = chunk_id
+
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+
+            from services.embeddings import get_embedding_backend_id
+            backend_id = get_embedding_backend_id()
+
+            for chunk_id, embedding in zip(chunk_ids, embeddings):
+                emb_blob = embedding.astype(np.float32).tobytes()
+                cursor.execute('''
+                    UPDATE chunks
+                    SET embedding = ?, embedding_backend = ?, embedding_dim = ?
+                    WHERE chunk_id = ?
+                ''', (emb_blob, backend_id, embedding_dim, chunk_id))
+
+            conn.commit()
+            conn.close()
+
+            final_count = _index.ntotal
+            print(f"[INFO] Stored {len(chunk_ids)} embeddings. Index size: {final_count}")
+
         except Exception as e:
-            print(f"[ERROR] Index access failed: {e}")
-            raise
-
-        embeddings_list = []
-        for e in embeddings:
-            arr = e.astype(np.float32, copy=False)
-            embeddings_list.append(np.ascontiguousarray(arr))
-
-        embeddings_array = np.array(embeddings_list, dtype=np.float32)
-        embeddings_array = np.ascontiguousarray(embeddings_array)
-
-        print(f"[INFO] Adding {len(embeddings_array)} embeddings to index")
-
-        start_idx = _index.ntotal
-        _index.add(embeddings_array)
-
-        for i, chunk_id in enumerate(chunk_ids):
-            _index_to_chunk_id[start_idx + i] = chunk_id
-
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-
-        from services.embeddings import get_embedding_backend_id
-        backend_id = get_embedding_backend_id()
-
-        for chunk_id, embedding in zip(chunk_ids, embeddings):
-            emb_blob = embedding.astype(np.float32).tobytes()
-            cursor.execute('''
-                UPDATE chunks
-                SET embedding = ?, embedding_backend = ?, embedding_dim = ?
-                WHERE chunk_id = ?
-            ''', (emb_blob, backend_id, embedding_dim, chunk_id))
-
-        conn.commit()
-        conn.close()
-
-        final_count = _index.ntotal
-        print(f"[INFO] Stored {len(chunk_ids)} embeddings. Index size: {final_count}")
-
-    except Exception as e:
-        print(f"[ERROR] Failed to store embeddings: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        raise Exception(f"Error storing embeddings: {str(e)}")
+            print(f"[ERROR] Failed to store embeddings: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            raise Exception(f"Error storing embeddings: {str(e)}")
 
 
 def search_similar(query_embedding: np.ndarray, top_k: int = 5,
@@ -215,134 +220,132 @@ def search_similar(query_embedding: np.ndarray, top_k: int = 5,
     if faiss is None:
         raise Exception("FAISS not installed")
 
-    try:
-        if not isinstance(query_embedding, np.ndarray):
-            raise TypeError("Query embedding must be numpy array")
-        if query_embedding.ndim != 1:
-            raise ValueError("Query embedding must be 1D")
+    with _lock:
+        try:
+            if not isinstance(query_embedding, np.ndarray):
+                raise TypeError("Query embedding must be numpy array")
+            if query_embedding.ndim != 1:
+                raise ValueError("Query embedding must be 1D")
 
-        if _index is None:
-            from services.embeddings import get_embedding_dimension
-            initialize_index(db_path, get_embedding_dimension())
+            if not db_path:
+                from flask import current_app
+                db_path = current_app.config['DATABASE']
 
-        if _index.ntotal == 0:
-            print("[WARN] Index is empty")
-            return []
+            if _index is None:
+                from services.embeddings import get_embedding_dimension
+                initialize_index(db_path, get_embedding_dimension())
 
-        if len(query_embedding) != _index.d:
-            raise ValueError(f"Dimension mismatch: {len(query_embedding)} vs {_index.d}")
+            if _index.ntotal == 0:
+                print("[WARN] Index is empty")
+                return []
 
-        query_embedding = query_embedding.astype(np.float32)
-        query_array = np.array([query_embedding], dtype=np.float32)
-        query_array = np.ascontiguousarray(query_array)
+            if len(query_embedding) != _index.d:
+                raise ValueError(f"Dimension mismatch: {len(query_embedding)} vs {_index.d}")
 
-        search_k = min(max(top_k * 3, 10), _index.ntotal)
-        distances, indices = _index.search(query_array, search_k)
+            query_embedding = query_embedding.astype(np.float32)
+            query_array = np.array([query_embedding], dtype=np.float32)
+            query_array = np.ascontiguousarray(query_array)
 
-        from flask import current_app
-        conn = sqlite3.connect(current_app.config['DATABASE'])
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+            if filter_docs:
+                search_k = _index.ntotal
+            else:
+                search_k = min(max(top_k * 3, 10), _index.ntotal)
+            distances, indices = _index.search(query_array, search_k)
 
-        results = []
-        for i, idx in enumerate(indices[0]):
-            if idx == -1:
-                continue
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
 
-            chunk_id = _index_to_chunk_id.get(int(idx))
-            if not chunk_id:
-                continue
-
-            cursor.execute('''
-                SELECT c.*, d.filename
-                FROM chunks c
-                JOIN documents d ON c.document_id = d.id
-                WHERE c.chunk_id = ?
-            ''', (chunk_id,))
-
-            row = cursor.fetchone()
-            if row:
-                doc_id = row['document_id']
-                if filter_docs and doc_id not in filter_docs:
+            filter_doc_set = set(filter_docs) if filter_docs else None
+            results = []
+            for i, idx in enumerate(indices[0]):
+                if idx == -1:
                     continue
 
-                distance = distances[0][i]
-                similarity = 1.0 / (1.0 + distance)
+                chunk_id = _index_to_chunk_id.get(int(idx))
+                if not chunk_id:
+                    continue
 
-                results.append({
-                    'chunk_id': chunk_id,
-                    'document_id': doc_id,
-                    'filename': row['filename'],
-                    'content': row['content'],
-                    'chunk_index': row['chunk_index'],
-                    'similarity': float(similarity)
-                })
+                cursor.execute('''
+                    SELECT c.*, d.filename
+                    FROM chunks c
+                    JOIN documents d ON c.document_id = d.id
+                    WHERE c.chunk_id = ?
+                ''', (chunk_id,))
 
-                if len(results) >= top_k:
-                    break
+                row = cursor.fetchone()
+                if row:
+                    doc_id = row['document_id']
+                    if filter_doc_set is not None and doc_id not in filter_doc_set:
+                        continue
 
-        conn.close()
-        return results
+                    distance = distances[0][i]
+                    similarity = 1.0 / (1.0 + distance)
 
-    except Exception as e:
-        print(f"[ERROR] Search failed: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        raise Exception(f"Error searching: {str(e)}")
+                    results.append({
+                        'chunk_id': chunk_id,
+                        'document_id': doc_id,
+                        'filename': row['filename'],
+                        'content': row['content'],
+                        'chunk_index': row['chunk_index'],
+                        'similarity': float(similarity)
+                    })
+
+                    if len(results) >= top_k:
+                        break
+
+            conn.close()
+            return results
+
+        except Exception as e:
+            print(f"[ERROR] Search failed: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            raise Exception(f"Error searching: {str(e)}")
 
 
 def delete_document_embeddings(document_id: int, db_path: str):
     """Delete embeddings for a document"""
     global _index, _index_to_chunk_id
 
-    try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute('UPDATE chunks SET embedding = NULL WHERE document_id = ?', (document_id,))
-        conn.commit()
-        conn.close()
+    with _lock:
+        try:
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+            cursor.execute('UPDATE chunks SET embedding = NULL WHERE document_id = ?', (document_id,))
+            conn.commit()
+            conn.close()
 
-        _index = None
-        _index_to_chunk_id.clear()
+            _index = None
+            _index_to_chunk_id.clear()
 
-        from services.embeddings import get_embedding_dimension
-        initialize_index(db_path, get_embedding_dimension(), refresh_stale=False)
+            from services.embeddings import get_embedding_dimension
+            initialize_index(db_path, get_embedding_dimension(), refresh_stale=False)
 
-        print(f"Removed embeddings for document {document_id}")
+            print(f"Removed embeddings for document {document_id}")
 
-    except Exception as e:
-        print(f"[WARN] Could not delete embeddings: {e}")
+        except Exception as e:
+            print(f"[WARN] Could not delete embeddings: {e}")
 
 
-def get_vector_db_stats(db_path: str) -> Dict:
+def get_vector_db_stats(db_path: str = None) -> Dict:
     """Get vector database statistics"""
     global _index
 
-    print(f"[DEBUG] get_vector_db_stats called, _index is {_index}")
+    with _lock:
+        try:
+            if _index is None and db_path:
+                from services.embeddings import get_embedding_dimension
+                initialize_index(db_path, get_embedding_dimension())
 
-    try:
-        if _index is not None:
-            print(f"[DEBUG] Index exists, trying to access properties...")
-            try:
-                total = _index.ntotal
-                dim = _index.d
-                print(f"[DEBUG] Successfully got stats: total={total}, dim={dim}")
+            if _index is not None:
                 return {
-                    'total_vectors': int(total),
-                    'dimension': int(dim),
+                    'total_vectors': int(_index.ntotal),
+                    'dimension': int(_index.d),
                     'index_type': 'FAISS IndexFlatL2 (in-memory)'
                 }
-            except Exception as e:
-                print(f"[ERROR] Could not access index: {e}")
-                import traceback
-                traceback.print_exc()
-        else:
-            print(f"[DEBUG] Index is None, returning defaults")
-
-    except Exception as e:
-        print(f"[ERROR] Error in get_vector_db_stats: {e}")
-        import traceback
-        traceback.print_exc()
+        except Exception as e:
+            print(f"[ERROR] Error in get_vector_db_stats: {e}")
 
     return {
         'total_vectors': 0,
@@ -358,18 +361,19 @@ def clear_vector_db(db_path: str):
     if faiss is None:
         return
 
-    try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute('UPDATE chunks SET embedding = NULL')
-        conn.commit()
-        conn.close()
+    with _lock:
+        try:
+            conn = sqlite3.connect(db_path)
+            cursor = conn.cursor()
+            cursor.execute('UPDATE chunks SET embedding = NULL')
+            conn.commit()
+            conn.close()
 
-        from services.embeddings import get_embedding_dimension
-        dimension = get_embedding_dimension()
-        _index = faiss.IndexFlatL2(dimension)
-        _index_to_chunk_id.clear()
+            from services.embeddings import get_embedding_dimension
+            dimension = get_embedding_dimension()
+            _index = faiss.IndexFlatL2(dimension)
+            _index_to_chunk_id.clear()
 
-        print("Vector database cleared")
-    except Exception as e:
-        print(f"[WARN] Could not clear vector database: {e}")
+            print("Vector database cleared")
+        except Exception as e:
+            print(f"[WARN] Could not clear vector database: {e}")

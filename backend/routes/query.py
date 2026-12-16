@@ -1,6 +1,7 @@
 """
 Query route for handling knowledge queries
 """
+import sqlite3
 import sys
 import time
 import traceback
@@ -26,22 +27,28 @@ def query_knowledge():
         start_time = time.time()
 
         # Get query from request
-        data = request.get_json()
+        data = request.get_json(silent=True)
 
-        if not data or 'query' not in data:
+        if not data or not isinstance(data.get('query'), str):
             print("[ERROR] No query provided in request")
             return jsonify({'error': 'No query provided'}), 400
 
         query_text = data['query'].strip()
         top_k = data.get('top_k', 5)
-        filter_docs = data.get('filter_docs', None)
+        raw_filter_docs = data.get('filter_docs', None)
+        filter_docs = None
+        if isinstance(raw_filter_docs, list) and len(raw_filter_docs) > 0:
+            try:
+                filter_docs = [int(doc_id) for doc_id in raw_filter_docs]
+            except (TypeError, ValueError):
+                return jsonify({'error': 'filter_docs must be a list of integer document IDs'}), 400
 
         if not query_text or len(query_text) == 0:
             print("[ERROR] Query is empty")
             return jsonify({'error': 'Query cannot be empty'}), 400
 
         # Validate top_k
-        if not isinstance(top_k, int) or top_k < 1 or top_k > 50:
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 50:
             print(f"[WARN] Invalid top_k value: {top_k}, using default 5")
             top_k = 5
 
@@ -149,44 +156,102 @@ def query_knowledge():
 def search_documents():
     """
     Search for documents containing specific keywords
-    Accepts: JSON with 'keywords' field
+    Accepts: JSON with 'keywords' field (and optional 'filter_docs')
     Returns: JSON with matching documents
     """
     try:
-        data = request.get_json()
-        
-        if not data or 'keywords' not in data:
-            return jsonify({'error': 'No keywords provided'}), 400
-        
-        keywords = data['keywords']
+        data = request.get_json(silent=True)
 
-        # Generate embedding for keywords
+        if not data or not isinstance(data.get('keywords'), str):
+            return jsonify({'error': 'No keywords provided'}), 400
+
+        keywords = data['keywords'].strip()
+        if not keywords:
+            return jsonify({'error': 'Keywords cannot be empty'}), 400
+
+        raw_filter_docs = data.get('filter_docs', None)
+        filter_docs = None
+        if isinstance(raw_filter_docs, list) and len(raw_filter_docs) > 0:
+            try:
+                filter_docs = [int(doc_id) for doc_id in raw_filter_docs]
+            except (TypeError, ValueError):
+                return jsonify({'error': 'filter_docs must be a list of integer document IDs'}), 400
+
+        db_path = current_app.config['DATABASE']
+
+        # Exact/substring SQLite matches first
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        terms = [t for t in keywords.lower().split() if len(t) >= 2] or [keywords.lower()]
+        where_clauses = ["LOWER(c.content) LIKE ?" for _ in terms]
+        params = [f"%{term}%" for term in terms]
+
+        sql = f'''
+            SELECT c.chunk_id, c.document_id, c.content, c.chunk_index, d.filename
+            FROM chunks c
+            JOIN documents d ON c.document_id = d.id
+            WHERE ({' OR '.join(where_clauses)})
+        '''
+        if filter_docs:
+            placeholders = ','.join('?' for _ in filter_docs)
+            sql += f' AND c.document_id IN ({placeholders})'
+            params.extend(filter_docs)
+        sql += ' LIMIT 25'
+
+        cursor.execute(sql, params)
+        exact_rows = cursor.fetchall()
+        conn.close()
+
+        # Vector search for semantic matches
         from services.embeddings import generate_embeddings
         keyword_embedding = generate_embeddings([keywords])[0]
-
-        # Search for similar content
         from services.vectordb import search_similar
-        results = search_similar(keyword_embedding, top_k=10, db_path=current_app.config['DATABASE'])
-        
-        # Group by document
+        vector_results = search_similar(
+            keyword_embedding, top_k=10, filter_docs=filter_docs, db_path=db_path
+        )
+
+        # Merge exact and vector results without duplicate chunks
         doc_results = {}
-        for result in results:
-            doc_id = result['document_id']
+        seen_chunks = set()
+
+        def add_match(doc_id, filename, chunk_id, content, similarity):
+            if chunk_id in seen_chunks:
+                return
+            seen_chunks.add(chunk_id)
             if doc_id not in doc_results:
                 doc_results[doc_id] = {
                     'document_id': doc_id,
-                    'filename': result.get('filename', 'Unknown'),
+                    'filename': filename or 'Unknown',
                     'matches': []
                 }
+            snippet = content[:220] + '...' if len(content) > 220 else content
             doc_results[doc_id]['matches'].append({
-                'content': result['content'][:150] + '...' if len(result['content']) > 150 else result['content'],
-                'similarity': result.get('similarity', 0.0)
+                'chunk_id': chunk_id,
+                'content': snippet,
+                'similarity': float(similarity)
             })
-        
+
+        for row in exact_rows:
+            content_lower = row['content'].lower()
+            matched_terms = sum(1 for t in terms if t in content_lower)
+            exact_score = min(0.95, 0.65 + 0.3 * (matched_terms / len(terms)))
+            add_match(row['document_id'], row['filename'], row['chunk_id'], row['content'], exact_score)
+
+        for result in vector_results:
+            add_match(
+                result['document_id'],
+                result.get('filename', 'Unknown'),
+                result['chunk_id'],
+                result['content'],
+                result.get('similarity', 0.0)
+            )
+
         return jsonify({
             'results': list(doc_results.values()),
             'total_documents': len(doc_results)
         }), 200
-        
+
     except Exception as e:
         return jsonify({'error': str(e)}), 500

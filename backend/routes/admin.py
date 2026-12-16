@@ -70,7 +70,7 @@ def get_document_details(document_id):
         
         # Get chunks info
         cursor.execute('''
-            SELECT chunk_id, chunk_index, LENGTH(content) as content_length
+            SELECT chunk_id, chunk_index, content, LENGTH(content) as content_length
             FROM chunks
             WHERE document_id = ?
             ORDER BY chunk_index
@@ -81,6 +81,7 @@ def get_document_details(document_id):
             chunks.append({
                 'chunk_id': row['chunk_id'],
                 'chunk_index': row['chunk_index'],
+                'content': row['content'],
                 'content_length': row['content_length']
             })
         
@@ -117,19 +118,16 @@ def delete_document(document_id):
             return jsonify({'error': 'Document not found'}), 404
         
         file_path = result[0]
+        db_path = current_app.config['DATABASE']
 
-        # Delete from vector database
-        from services.vectordb import delete_document_embeddings
-        delete_document_embeddings(document_id, current_app.config['DATABASE'])
-        
-        # Delete chunks from database
+        # Delete chunks and document from SQLite first, then rebuild FAISS index
         cursor.execute('DELETE FROM chunks WHERE document_id = ?', (document_id,))
-        
-        # Delete document from database
         cursor.execute('DELETE FROM documents WHERE id = ?', (document_id,))
-        
         conn.commit()
         conn.close()
+
+        from services.vectordb import delete_document_embeddings
+        delete_document_embeddings(document_id, db_path)
         
         # Delete physical file if it exists
         if file_path and os.path.exists(file_path):
@@ -172,13 +170,16 @@ def get_system_stats():
 
         conn.close()
 
+        from services.vectordb import get_vector_db_stats
+        vector_stats = get_vector_db_stats(current_app.config['DATABASE'])
+
         return jsonify({
             'total_documents': total_docs,
             'status_breakdown': status_counts,
             'total_chunks': total_chunks,
             'total_storage_bytes': total_size,
             'total_storage_mb': round(total_size / (1024 * 1024), 2),
-            'vector_db': {'total_vectors': 0, 'dimension': 0, 'index_type': 'Not initialized'}
+            'vector_db': vector_stats
         }), 200
 
     except Exception as e:
@@ -215,12 +216,12 @@ def clear_all_data():
                 except Exception as e:
                     print(f"Warning: Could not delete file {file_path}: {e}")
         
-        # Clear vector database (if implemented)
+        # Clear vector database
         try:
             from services.vectordb import clear_vector_db
             clear_vector_db(current_app.config['DATABASE'])
-        except:
-            pass
+        except Exception as e:
+            print(f"[WARN] Could not clear vector database: {e}")
         
         return jsonify({
             'success': True,

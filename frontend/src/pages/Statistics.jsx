@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { getStatistics, clearAllData } from '../services/api'
-import { AlertTriangle, BarChart3, Database, FileText, Layers, RefreshCw, Trash2 } from 'lucide-react'
+import { AlertCircle, AlertTriangle, BarChart3, CheckCircle, Database, FileText, Layers, RefreshCw, Trash2 } from 'lucide-react'
 
 function Statistics() {
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(true)
   const [clearing, setClearing] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
+  const [statusMessage, setStatusMessage] = useState(null)
 
   useEffect(() => {
     fetchStats()
@@ -27,17 +28,22 @@ function Statistics() {
   const handleClearData = async () => {
     if (!confirmClear) {
       setConfirmClear(true)
+      setStatusMessage(null)
       return
     }
 
     setClearing(true)
+    setStatusMessage(null)
     try {
       await clearAllData()
-      alert('All data cleared successfully!')
+      setStatusMessage({ type: 'success', text: 'All documents and vector data cleared successfully.' })
       setConfirmClear(false)
       fetchStats()
     } catch (error) {
-      alert('Error clearing data: ' + error.message)
+      setStatusMessage({
+        type: 'error',
+        text: error.response?.data?.error || error.message || 'Failed to clear data',
+      })
     } finally {
       setClearing(false)
     }
@@ -142,6 +148,16 @@ function Statistics() {
 
           <section>
             <h2 className="mb-4 text-2xl font-black text-ink">System Actions</h2>
+            {statusMessage && (
+              <div
+                className={`mb-4 flex items-center gap-2 rounded-lg border-2 border-ink p-4 font-black shadow-[4px_4px_0_#101010] ${
+                  statusMessage.type === 'success' ? 'bg-green-100 text-green-950' : 'bg-red-100 text-red-950'
+                }`}
+              >
+                {statusMessage.type === 'success' ? <CheckCircle size={20} /> : <AlertCircle size={20} />}
+                <span>{statusMessage.text}</span>
+              </div>
+            )}
             <div className="toolbar-panel space-y-4 p-5">
               <button onClick={fetchStats} className="btn-primary w-full">
                 <RefreshCw size={18} />

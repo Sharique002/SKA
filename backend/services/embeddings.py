@@ -1,8 +1,10 @@
 """
 Embedding generation service
 """
+from collections import Counter
 from typing import Iterable, List
 import hashlib
+import math
 import os
 import re
 import ssl
@@ -13,6 +15,14 @@ import numpy as np
 # Global model instance
 _model = None
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "how", "i",
+    "in", "is", "it", "its", "may", "might", "of", "on", "or", "shall",
+    "should", "that", "the", "their", "there", "these", "they", "this",
+    "those", "to", "was", "were", "what", "when", "where", "which", "who",
+    "whom", "why", "will", "with", "would", "you", "your"
+})
 
 
 class HashingEmbeddingModel:
@@ -32,6 +42,12 @@ class HashingEmbeddingModel:
             return result
         return result.tolist()
 
+    def _add_feature(self, vector: np.ndarray, feature: str, weight: float):
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+        bucket = int.from_bytes(digest[:4], "little") % self.dimension
+        sign = 1.0 if digest[4] & 1 else -1.0
+        vector[bucket] += sign * weight
+
     def _embed(self, text: str) -> np.ndarray:
         tokens = _TOKEN_RE.findall((text or "").lower())
         vector = np.zeros(self.dimension, dtype=np.float32)
@@ -39,14 +55,24 @@ class HashingEmbeddingModel:
         if not tokens:
             return vector
 
-        features = list(tokens)
-        features.extend(f"{left}_{right}" for left, right in zip(tokens, tokens[1:]))
+        content_tokens = [tok for tok in tokens if tok not in _STOPWORDS]
+        unigram_counts = Counter(tokens)
+        for token, count in unigram_counts.items():
+            base_weight = 0.2 if token in _STOPWORDS else 1.0
+            self._add_feature(vector, f"w:{token}", base_weight * (1.0 + math.log(count)))
 
-        for feature in features:
-            digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
-            bucket = int.from_bytes(digest[:4], "little") % self.dimension
-            sign = 1.0 if digest[4] & 1 else -1.0
-            vector[bucket] += sign
+        # Use content tokens for bigrams so filler words don't dominate phrases
+        bigram_source = content_tokens if len(content_tokens) >= 2 else tokens
+        bigram_counts = Counter(f"{left}_{right}" for left, right in zip(bigram_source, bigram_source[1:]))
+        for bigram, count in bigram_counts.items():
+            self._add_feature(vector, f"b:{bigram}", 0.8 * (1.0 + math.log(count)))
+
+        # Character 4-grams help match morphological variants (e.g., topic/topics)
+        for token in set(content_tokens):
+            if len(token) >= 5:
+                padded = f"<{token}>"
+                for i in range(len(padded) - 3):
+                    self._add_feature(vector, f"c:{padded[i:i+4]}", 0.3)
 
         norm = np.linalg.norm(vector)
         if norm > 0:
@@ -133,7 +159,7 @@ def get_embedding_backend_id() -> str:
         model_name = os.getenv('SKA_SENTENCE_MODEL', 'all-MiniLM-L6-v2')
         return f"{backend}:{model_name}"
     dimension = int(os.getenv('SKA_EMBEDDING_DIM', '384'))
-    return f"{backend}:{dimension}"
+    return f"{backend}-v2:{dimension}"
 
 
 def generate_embeddings(texts: List[str]) -> List[np.ndarray]:

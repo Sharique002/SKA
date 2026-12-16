@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { listDocuments, deleteDocument } from '../services/api'
-import { FileText, Filter, RefreshCw, Search, Trash2 } from 'lucide-react'
+import { listDocuments, deleteDocument, getDocumentDetails } from '../services/api'
+import { AlertCircle, Eye, FileText, Filter, RefreshCw, Search, Trash2, X } from 'lucide-react'
 
 function Documents() {
   const [documents, setDocuments] = useState([])
@@ -8,6 +8,9 @@ function Documents() {
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState('All')
   const [deleting, setDeleting] = useState(null)
+  const [errorMsg, setErrorMsg] = useState('')
+  const [selectedDoc, setSelectedDoc] = useState(null)
+  const [loadingDetails, setLoadingDetails] = useState(false)
 
   useEffect(() => {
     fetchDocuments()
@@ -26,12 +29,31 @@ function Documents() {
   const fetchDocuments = async () => {
     try {
       setLoading(true)
+      setErrorMsg('')
       const response = await listDocuments()
       setDocuments(response.data.documents || [])
     } catch (error) {
       console.error('Error fetching documents:', error)
+      setErrorMsg(error.response?.data?.error || error.message || 'Failed to load documents')
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleInspect = async (docId) => {
+    if (selectedDoc?.id === docId) {
+      setSelectedDoc(null)
+      return
+    }
+    setLoadingDetails(true)
+    setErrorMsg('')
+    try {
+      const response = await getDocumentDetails(docId)
+      setSelectedDoc(response.data)
+    } catch (error) {
+      setErrorMsg(error.response?.data?.error || error.message || 'Failed to load document chunks')
+    } finally {
+      setLoadingDetails(false)
     }
   }
 
@@ -39,12 +61,16 @@ function Documents() {
     if (!window.confirm(`Are you sure you want to delete "${filename}"?`)) return
 
     setDeleting(docId)
+    setErrorMsg('')
     try {
       await deleteDocument(docId)
       setDocuments(documents.filter((d) => d.id !== docId))
+      if (selectedDoc?.id === docId) {
+        setSelectedDoc(null)
+      }
     } catch (error) {
       console.error('Error deleting document:', error)
-      alert('Failed to delete document')
+      setErrorMsg(error.response?.data?.error || error.message || 'Failed to delete document')
     } finally {
       setDeleting(null)
     }
@@ -64,6 +90,13 @@ function Documents() {
   }
 
   const formatBytes = (bytes = 0) => `${(bytes / 1024).toFixed(2)} KB`
+
+  const formatUploadDate = (value) => {
+    if (!value) return 'Unknown'
+    const normalized = value.includes('T') ? value : `${value.replace(' ', 'T')}Z`
+    const parsed = new Date(normalized)
+    return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString()
+  }
 
   return (
     <div className="animate-fade-in space-y-8">
@@ -87,6 +120,13 @@ function Documents() {
           </button>
         </div>
       </section>
+
+      {errorMsg && (
+        <div className="flex items-center gap-2 rounded-lg border-2 border-ink bg-red-100 p-4 font-black text-red-950 shadow-[4px_4px_0_#101010]">
+          <AlertCircle size={20} />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       <section className="toolbar-panel p-5">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -155,20 +195,55 @@ function Documents() {
                     </div>
                     <div className="rounded-md border-2 border-ink bg-[#ffe1cc] p-3">
                       <p className="font-black uppercase text-gray-500">Uploaded</p>
-                      <p className="mt-1 font-black text-ink">{new Date(doc.upload_date).toLocaleDateString()}</p>
+                      <p className="mt-1 font-black text-ink">{formatUploadDate(doc.upload_date)}</p>
                     </div>
                   </div>
                 </div>
 
-                <button
-                  onClick={() => handleDelete(doc.id, doc.filename)}
-                  disabled={deleting === doc.id}
-                  className="btn-secondary h-11 w-11 flex-shrink-0 p-0 text-red-700 hover:bg-red-100"
-                  aria-label={`Delete ${doc.filename}`}
-                >
-                  <Trash2 size={20} />
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => handleInspect(doc.id)}
+                    disabled={loadingDetails}
+                    className="btn-secondary h-11 w-11 flex-shrink-0 p-0"
+                    aria-label={`Inspect chunks for ${doc.filename}`}
+                    title="View chunks"
+                  >
+                    {selectedDoc?.id === doc.id ? <X size={20} /> : <Eye size={20} />}
+                  </button>
+                  <button
+                    onClick={() => handleDelete(doc.id, doc.filename)}
+                    disabled={deleting === doc.id}
+                    className="btn-secondary h-11 w-11 flex-shrink-0 p-0 text-red-700 hover:bg-red-100"
+                    aria-label={`Delete ${doc.filename}`}
+                    title="Delete document"
+                  >
+                    <Trash2 size={20} />
+                  </button>
+                </div>
               </div>
+
+              {selectedDoc?.id === doc.id && (
+                <div className="mt-5 border-t-2 border-ink pt-4">
+                  <p className="mb-3 text-sm font-black uppercase text-gray-700">
+                    Chunks ({selectedDoc.chunks?.length || 0})
+                  </p>
+                  {selectedDoc.chunks && selectedDoc.chunks.length > 0 ? (
+                    <div className="max-h-80 space-y-3 overflow-y-auto pr-1">
+                      {selectedDoc.chunks.map((chunk) => (
+                        <div key={chunk.chunk_id} className="rounded-md border-2 border-dashed border-gray-500 bg-[#fffdf7] p-3">
+                          <div className="mb-1 flex items-center justify-between text-xs font-black uppercase text-gray-500">
+                            <span>Chunk #{chunk.chunk_index + 1}</span>
+                            <span>{chunk.content_length} chars</span>
+                          </div>
+                          <p className="whitespace-pre-line text-sm font-medium text-gray-800">{chunk.content}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-sm font-semibold text-gray-500">No chunks stored for this document.</p>
+                  )}
+                </div>
+              )}
             </article>
           ))
         ) : (

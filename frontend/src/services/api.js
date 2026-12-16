@@ -1,7 +1,12 @@
 import axios from 'axios'
 
 // Determine API base URL based on environment
-let API_BASE_URL = 'http://localhost:5000/api'
+const defaultProdUrl =
+  typeof window !== 'undefined'
+    ? `http://${window.location.hostname}:5000/api`
+    : 'http://localhost:5000/api'
+
+let API_BASE_URL = defaultProdUrl
 
 // If running in development with vite, use the proxy
 if (import.meta.env.DEV) {
@@ -20,13 +25,11 @@ const api = axios.create({
   timeout: 120000,
 })
 
-// Upload Document
+// Upload Document (let browser set multipart boundary automatically)
 export const uploadDocument = async (file) => {
   const formData = new FormData()
   formData.append('file', file)
-  return api.post('/upload/', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-  })
+  return api.post('/upload/', formData)
 }
 
 // Get Upload Status
@@ -35,13 +38,21 @@ export const getUploadStatus = async (docId) => {
 }
 
 // Query Knowledge Base
-export const queryKnowledge = async (query, topK = 5) => {
-  return api.post('/query/', { query, top_k: topK })
+export const queryKnowledge = async (query, topK = 5, filterDocs = null) => {
+  const payload = { query, top_k: topK }
+  if (Array.isArray(filterDocs) && filterDocs.length > 0) {
+    payload.filter_docs = filterDocs
+  }
+  return api.post('/query/', payload)
 }
 
 // Search Documents
-export const searchDocuments = async (keywords) => {
-  return api.post('/query/search', { keywords })
+export const searchDocuments = async (keywords, filterDocs = null) => {
+  const payload = { keywords }
+  if (Array.isArray(filterDocs) && filterDocs.length > 0) {
+    payload.filter_docs = filterDocs
+  }
+  return api.post('/query/search', payload)
 }
 
 // List Documents

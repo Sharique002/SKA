@@ -6,7 +6,7 @@ Write-Host "[*] Starting SKA with Docker..." -ForegroundColor Green
 Write-Host ""
 
 # Check if Docker is running
-$dockerStatus = docker ps 2>$null
+docker info >$null 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[X] Docker is not running. Please start Docker Desktop." -ForegroundColor Red
     exit 1
@@ -14,7 +14,12 @@ if ($LASTEXITCODE -ne 0) {
 
 # Start containers (build if needed)
 Write-Host "[*] Building and starting containers..." -ForegroundColor Cyan
-docker-compose up -d --build
+docker compose version >$null 2>&1
+if ($LASTEXITCODE -eq 0) {
+    docker compose up -d --build
+} else {
+    docker-compose up -d --build
+}
 
 if ($LASTEXITCODE -eq 0) {
     Write-Host "[OK] Containers started successfully!" -ForegroundColor Green

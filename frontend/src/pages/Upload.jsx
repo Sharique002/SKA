@@ -15,11 +15,29 @@ function Upload() {
     fetchDocuments()
   }, [])
 
+  const ALLOWED_EXTS = ['pdf', 'docx', 'doc', 'txt', 'md']
+
   const selectFile = (selected) => {
-    if (selected) {
-      setFile(selected)
-      setResult(null)
+    if (!selected) return
+    const ext = selected.name.includes('.') ? selected.name.split('.').pop().toLowerCase() : ''
+    if (!ALLOWED_EXTS.includes(ext)) {
+      setFile(null)
+      setResult({
+        success: false,
+        error: `Unsupported file type ".${ext || 'unknown'}". Allowed types: PDF, DOCX, DOC, TXT, MD.`,
+      })
+      return
     }
+    if (selected.size === 0) {
+      setFile(null)
+      setResult({
+        success: false,
+        error: 'The selected file is empty (0 bytes).',
+      })
+      return
+    }
+    setFile(selected)
+    setResult(null)
   }
 
   const handleFileSelect = (e) => {
@@ -80,6 +98,13 @@ function Upload() {
   }
 
   const formatBytes = (bytes = 0) => `${(bytes / 1024).toFixed(2)} KB`
+
+  const formatUploadDate = (value) => {
+    if (!value) return 'Unknown'
+    const normalized = value.includes('T') ? value : `${value.replace(' ', 'T')}Z`
+    const parsed = new Date(normalized)
+    return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleDateString()
+  }
 
   return (
     <div className="animate-fade-in space-y-8">
@@ -226,7 +251,7 @@ function Upload() {
                         <p><span className="font-black text-gray-500">Type</span><br />{doc.file_type.toUpperCase()}</p>
                         <p><span className="font-black text-gray-500">Chunks</span><br />{doc.num_chunks}</p>
                         <p><span className="font-black text-gray-500">Size</span><br />{formatBytes(doc.file_size)}</p>
-                        <p><span className="font-black text-gray-500">Uploaded</span><br />{new Date(doc.upload_date).toLocaleDateString()}</p>
+                        <p><span className="font-black text-gray-500">Uploaded</span><br />{formatUploadDate(doc.upload_date)}</p>
                       </div>
                     </div>
                   </div>

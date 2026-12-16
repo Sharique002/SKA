@@ -1,7 +1,19 @@
 """
 RAG (Retrieval Augmented Generation) service for generating answers
 """
+import re
 from typing import List, Dict, Tuple
+
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could",
+    "did", "do", "does", "for", "from", "had", "has", "have", "how", "i",
+    "in", "is", "it", "its", "may", "might", "of", "on", "or", "shall",
+    "should", "that", "the", "their", "there", "these", "they", "this",
+    "those", "to", "was", "were", "what", "when", "where", "which", "who",
+    "whom", "why", "will", "with", "would", "you", "your"
+})
 
 
 def generate_answer(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]:
@@ -37,108 +49,129 @@ def generate_answer(query: str, similar_chunks: List[Dict]) -> Tuple[str, float]
 def generate_answer_from_context(query: str, similar_chunks: List[Dict]) -> str:
     """
     Generate a concise, professional answer by synthesizing information from retrieved chunks.
-    Mimics behavior of trained LLM RAG systems - short, direct, and well-synthesized.
 
     Args:
         query: User's question
         similar_chunks: List of relevant chunks
 
     Returns:
-        Professional, synthesized answer based on context
+        Synthesized answer based on context
     """
     if not similar_chunks:
         return "No relevant information found to answer the query."
 
     # Extract and clean content from top chunks
     cleaned_chunks = []
-    for chunk in similar_chunks[:4]:  # Use top 4 most relevant chunks
-        content = chunk['content'].strip()
-        # Clean up excessive whitespace and remove URLs for cleaner output
-        content = ' '.join(content.split())
-
+    for chunk in similar_chunks[:5]:
+        content = ' '.join((chunk.get('content') or '').split())
+        if not content:
+            continue
         cleaned_chunks.append({
             'content': content,
             'filename': chunk.get('filename', 'Unknown'),
-            'similarity': chunk.get('similarity', 0)
+            'similarity': float(chunk.get('similarity', 0.0))
         })
 
-    # Synthesize answer from chunks - extract key information
+    if not cleaned_chunks:
+        return "No relevant information found to answer the query."
+
     answer_text = synthesize_answer(query, cleaned_chunks)
 
-    # Build final answer with clean source attribution
-    answer_parts = [answer_text]
+    # Deduplicate sources while preserving highest similarity per document
+    source_scores: Dict[str, float] = {}
+    for chunk in cleaned_chunks:
+        fname = chunk['filename']
+        if fname not in source_scores or chunk['similarity'] > source_scores[fname]:
+            source_scores[fname] = chunk['similarity']
 
-    # Add concise source information
-    source_list = []
-    for chunk in cleaned_chunks[:3]:  # Show top 3 sources
-        if chunk['similarity'] > 0.3:  # Only show relevant sources
-            source_list.append(f"{chunk['filename']} ({chunk['similarity']:.0%})")
+    source_list = [
+        f"{fname} ({sim:.0%})"
+        for fname, sim in list(source_scores.items())[:3]
+    ]
 
     if source_list:
-        answer_parts.append(f"\n\n**Sources:** {', '.join(source_list)}")
+        return f"{answer_text}\n\nSources: {', '.join(source_list)}"
 
-    return "".join(answer_parts)
+    return answer_text
 
 
 def synthesize_answer(query: str, chunks: List[Dict]) -> str:
     """
     Synthesize a concise, professional answer from retrieved chunks.
-    Extracts key information and creates a natural, well-formed response.
+    Extracts key sentences using token overlap and vector similarity.
 
     Args:
         query: User's question
         chunks: Cleaned and relevant chunks
 
     Returns:
-        Synthesized answer (2-3 sentences)
+        Synthesized answer
     """
     if not chunks:
         return "I couldn't find relevant information to answer your question."
 
-    # Extract key information from chunks
-    combined_text = " ".join([chunk['content'] for chunk in chunks])
+    all_query_tokens = _TOKEN_RE.findall((query or "").lower())
+    query_keywords = {tok for tok in all_query_tokens if tok not in _STOPWORDS}
+    if not query_keywords:
+        query_keywords = set(all_query_tokens)
 
-    # Remove excessive length and create a summary-like answer
-    # Split into sentences for better processing
-    sentences = combined_text.replace('  ', ' ').split('. ')
-
-    # Take most relevant sentences (those that likely answer the query)
-    query_words = set(query.lower().split())
     scored_sentences = []
+    seen_normalized = set()
 
-    for sentence in sentences:
-        if not sentence.strip():
-            continue
-        # Score sentence relevance to query
-        sentence_lower = sentence.lower()
-        relevance = sum(1 for word in query_words if word in sentence_lower)
-        scored_sentences.append((sentence.strip(), relevance))
+    for chunk_rank, chunk in enumerate(chunks):
+        chunk_sim = float(chunk.get('similarity', 0.0))
+        raw_sentences = re.split(r'(?<=[.!?])\s+|\n+', chunk['content'])
 
-    # Sort by relevance and take top sentences
-    scored_sentences.sort(key=lambda x: x[1], reverse=True)
+        for sentence in raw_sentences:
+            sentence = ' '.join(sentence.split()).strip()
+            if len(sentence) < 15:
+                continue
 
-    # Build answer from top 2-3 most relevant sentences
-    answer_sentences = []
-    for sentence, _ in scored_sentences[:3]:
-        if sentence and len(answer_sentences) < 3:
-            # Clean up the sentence
-            sentence = sentence.replace('  ', ' ').strip()
-            if sentence and not sentence.endswith('.'):
-                sentence += '.'
-            answer_sentences.append(sentence)
+            norm_key = sentence.lower().rstrip('.!?')
+            if norm_key in seen_normalized:
+                continue
+            seen_normalized.add(norm_key)
 
-    if answer_sentences:
-        answer = " ".join(answer_sentences[:2])  # Keep to 2 sentences max
-        # Limit to ~300 characters for conciseness
-        if len(answer) > 300:
-            answer = answer[:297] + "..."
-        return answer
-    else:
-        # Fallback: return first 200 chars of combined text
-        text = combined_text[:200].strip()
-        if not text.endswith('.'):
+            sentence_tokens = set(_TOKEN_RE.findall(norm_key))
+            if not sentence_tokens:
+                continue
+
+            exact_matches = len(query_keywords & sentence_tokens)
+            # Also allow prefix/stem overlap (e.g. "topic" <-> "topics")
+            stem_matches = sum(
+                1 for qw in query_keywords
+                if qw not in sentence_tokens and len(qw) >= 4 and any(
+                    st.startswith(qw[:4]) for st in sentence_tokens if len(st) >= 4
+                )
+            )
+            keyword_score = (exact_matches + 0.5 * stem_matches) / max(len(query_keywords), 1)
+            combined_score = keyword_score * 2.0 + chunk_sim - (chunk_rank * 0.03)
+
+            scored_sentences.append((sentence, combined_score, exact_matches))
+
+    if not scored_sentences:
+        text = chunks[0]['content'][:500].strip()
+        if text and text[-1] not in '.!?':
             text += '.'
         return text
+
+    scored_sentences.sort(key=lambda item: item[1], reverse=True)
+
+    answer_sentences = []
+    total_len = 0
+    max_len = 650
+
+    for sentence, _, _ in scored_sentences:
+        if sentence[-1] not in '.!?':
+            sentence += '.'
+        if answer_sentences and total_len + len(sentence) + 1 > max_len:
+            break
+        answer_sentences.append(sentence)
+        total_len += len(sentence) + 1
+        if len(answer_sentences) >= 3:
+            break
+
+    return " ".join(answer_sentences)
 
 
 

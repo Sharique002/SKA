@@ -45,6 +45,8 @@ if (-not (Test-Path ".\frontend\node_modules")) {
     Pop-Location
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[X] Failed to install frontend dependencies" -ForegroundColor Red
+        Stop-Job $backendJob -ErrorAction SilentlyContinue
+        Remove-Job $backendJob -ErrorAction SilentlyContinue
         exit 1
     }
 }

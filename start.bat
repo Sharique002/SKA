@@ -9,7 +9,7 @@ echo ====================================
 echo.
 
 REM Check if Docker is running
-docker ps >nul 2>&1
+docker info >nul 2>&1
 if errorlevel 1 (
     color 0C
     echo ERROR: Docker is not running!
@@ -21,7 +21,12 @@ if errorlevel 1 (
 
 echo Starting containers...
 echo.
-docker-compose up -d
+docker compose version >nul 2>&1
+if errorlevel 1 (
+    docker-compose up -d --build
+) else (
+    docker compose up -d --build
+)
 
 timeout /t 3 /nobreak
 

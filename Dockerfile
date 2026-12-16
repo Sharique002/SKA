@@ -38,5 +38,5 @@ ENV FLASK_ENV=production
 ENV FLASK_DEBUG=false
 ENV PORT=8000
 
-# Run application with gunicorn
-CMD exec gunicorn --workers 2 --worker-class sync --timeout 120 --bind 0.0.0.0:$PORT backend.app:app
+# Run application with single worker + threads so the in-memory FAISS index is shared
+CMD exec gunicorn --workers 1 --threads 4 --worker-class gthread --timeout 120 --bind 0.0.0.0:$PORT backend.app:app

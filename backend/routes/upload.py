@@ -64,10 +64,16 @@ def upload_document():
         
         print(f"[INFO] File validation passed")
         
-        # Secure the filename and save
-        filename = secure_filename(file.filename)
+        # Extract extension from original filename before sanitizing
+        original_name = Path(file.filename).name
+        file_type = original_name.rsplit('.', 1)[1].lower()
+        safe_name = secure_filename(original_name)
+        if not safe_name or '.' not in safe_name:
+            safe_name = f"document.{file_type}"
+        display_filename = original_name
+
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        unique_filename = f"{timestamp}_{filename}"
+        unique_filename = f"{timestamp}_{uuid.uuid4().hex[:8]}_{safe_name}"
         
         # Ensure upload folder exists
         os.makedirs(current_app.config['UPLOAD_FOLDER'], exist_ok=True)
@@ -87,7 +93,6 @@ def upload_document():
             }), 500
         
         file_size = os.path.getsize(filepath)
-        file_type = filename.rsplit('.', 1)[1].lower()
         print(f"[INFO] File size: {file_size} bytes, type: {file_type}")
         
         # Insert document metadata into database
@@ -97,7 +102,7 @@ def upload_document():
         cursor.execute('''
             INSERT INTO documents (filename, file_type, file_size, status, file_path)
             VALUES (?, ?, ?, ?, ?)
-        ''', (filename, file_type, file_size, 'processing', filepath))
+        ''', (display_filename, file_type, file_size, 'processing', filepath))
         
         document_id = cursor.lastrowid
         conn.commit()
@@ -117,6 +122,8 @@ def upload_document():
             # Step 2: Chunk the text
             print(f"[INFO] Chunking text...")
             chunks = chunk_text(text_content)
+            if not chunks:
+                raise ValueError("No text chunks created from file")
             print(f"[INFO] Created {len(chunks)} chunks")
             
             # Step 3: Generate embeddings
@@ -132,34 +139,37 @@ def upload_document():
                 print(f"[ERROR] Embedding generation failed: {str(embed_error)}")
                 raise ValueError(f"Failed to generate embeddings: {str(embed_error)}")
             
-            # Step 4: Store in vector database
+            # Step 4: Store chunks in SQLite, then add to vector DB, then mark processed
             print(f"[INFO] Storing in database...")
             chunk_ids = []
             conn = sqlite3.connect(current_app.config['DATABASE'])
             cursor = conn.cursor()
             
-            for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+            for idx, chunk in enumerate(chunks):
                 chunk_id = f"{document_id}_{idx}_{uuid.uuid4().hex[:8]}"
                 chunk_ids.append(chunk_id)
                 
-                # Store chunk metadata in SQLite
                 cursor.execute('''
                     INSERT INTO chunks (chunk_id, document_id, content, chunk_index, metadata)
                     VALUES (?, ?, ?, ?, ?)
                 ''', (chunk_id, document_id, chunk, idx, '{}'))
-            
-            # Update document status
-            cursor.execute('''
-                UPDATE documents 
-                SET status = ?, num_chunks = ?
-                WHERE id = ?
-            ''', ('processed', len(chunks), document_id))
             
             conn.commit()
             conn.close()
             
             # Store embeddings in vector database
             store_embeddings(chunk_ids, embeddings, chunks, document_id, current_app.config['DATABASE'])
+
+            # Mark document processed only after embeddings are safely indexed
+            conn = sqlite3.connect(current_app.config['DATABASE'])
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE documents 
+                SET status = ?, num_chunks = ?
+                WHERE id = ?
+            ''', ('processed', len(chunks), document_id))
+            conn.commit()
+            conn.close()
             
             print(f"[SUCCESS] Document processed successfully: ID={document_id}, chunks={len(chunks)}")
             
@@ -167,7 +177,7 @@ def upload_document():
                 'success': True,
                 'message': 'Document uploaded and processed successfully',
                 'document_id': document_id,
-                'filename': filename,
+                'filename': display_filename,
                 'num_chunks': len(chunks)
             }), 200
             
@@ -176,13 +186,14 @@ def upload_document():
             import traceback
             traceback.print_exc()
             
-            # Update status to failed
+            # Clean up partial chunks and update status to failed
             try:
                 conn = sqlite3.connect(current_app.config['DATABASE'])
                 cursor = conn.cursor()
+                cursor.execute('DELETE FROM chunks WHERE document_id = ?', (document_id,))
                 cursor.execute('''
                     UPDATE documents 
-                    SET status = ?
+                    SET status = ?, num_chunks = 0
                     WHERE id = ?
                 ''', ('failed', document_id))
                 conn.commit()
