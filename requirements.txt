@@ -1,28 +1,30 @@
 # Smart Knowledge Assistant (SKA) - Requirements
 
 # Flask Backend
-Flask==3.0.0
-Flask-CORS==4.0.0
-werkzeug==3.0.1
-gunicorn==21.2.0
+Flask>=3.0.0,<4.0.0
+Flask-CORS>=4.0.0,<6.0.0
+werkzeug>=3.0.1,<4.0.0
+gunicorn>=21.2.0
 
 # Document Processing
-PyPDF2==3.0.1
-python-docx==1.1.0
+PyPDF2>=3.0.1
+python-docx>=1.1.0
 
 # Embeddings
 # The app uses a built-in NumPy hashing embedder by default.
 # Install requirements-ml.txt separately for optional sentence-transformers support.
 
 # Vector Database
-faiss-cpu==1.7.4
-numpy==1.24.3
+faiss-cpu>=1.7.4; python_version < "3.12"
+faiss-cpu>=1.8.0; python_version >= "3.12"
+numpy>=1.24.3,<2.0.0; python_version < "3.12"
+numpy>=1.26.4,<3.0.0; python_version >= "3.12"
 
 # Data Validation
-pydantic==2.5.2
+pydantic>=2.5.2
 
 # HTTP client
-requests==2.31.0
+requests>=2.31.0
 
 # Utilities
-python-dateutil==2.8.2
+python-dateutil>=2.8.2

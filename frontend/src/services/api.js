@@ -3,8 +3,8 @@ import axios from 'axios'
 // Determine API base URL based on environment
 const defaultProdUrl =
   typeof window !== 'undefined'
-    ? `http://${window.location.hostname}:5000/api`
-    : 'http://localhost:5000/api'
+    ? `http://${window.location.hostname === 'localhost' ? '127.0.0.1' : window.location.hostname}:5000/api`
+    : 'http://127.0.0.1:5000/api'
 
 let API_BASE_URL = defaultProdUrl
 

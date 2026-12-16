@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Menu, X, Home, Upload, Search, FileText, BarChart3, AlertCircle, CheckCircle, BrainCircuit } from 'lucide-react'
 
-function Layout({ children, backendOnline }) {
+function Layout({ children, backendOnline, onRetryHealth }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const location = useLocation()
 
@@ -109,12 +109,23 @@ function Layout({ children, backendOnline }) {
         {/* Page Content */}
         <main className="p-4 lg:p-8">
           {!backendOnline && (
-            <div className="mb-6 flex items-start gap-3 rounded-lg border-2 border-ink bg-red-100 p-4 shadow-[4px_4px_0_#101010]">
-              <AlertCircle className="mt-0.5 flex-shrink-0 text-red-700" />
-              <div>
-                <h3 className="font-black text-red-950">Backend offline</h3>
-                <p className="text-sm font-medium text-red-800">Make sure Flask backend is running on port 5000.</p>
+            <div className="mb-6 flex flex-col gap-3 rounded-lg border-2 border-ink bg-red-100 p-4 shadow-[4px_4px_0_#101010] sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="mt-0.5 flex-shrink-0 text-red-700" />
+                <div>
+                  <h3 className="font-black text-red-950">Backend offline</h3>
+                  <p className="text-sm font-medium text-red-800">Make sure Flask backend is running on port 5000.</p>
+                </div>
               </div>
+              {onRetryHealth && (
+                <button
+                  type="button"
+                  onClick={onRetryHealth}
+                  className="btn-secondary self-start text-sm sm:self-auto"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
           {children}

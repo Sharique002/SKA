@@ -13,12 +13,6 @@ function App() {
   const [backendOnline, setBackendOnline] = useState(false)
   const [loading, setLoading] = useState(true)
 
-  useEffect(() => {
-    checkBackendHealth()
-    const interval = setInterval(checkBackendHealth, 30000)
-    return () => clearInterval(interval)
-  }, [])
-
   const checkBackendHealth = async () => {
     try {
       const response = await api.get('/health')
@@ -29,6 +23,12 @@ function App() {
       setLoading(false)
     }
   }
+
+  useEffect(() => {
+    checkBackendHealth()
+    const interval = setInterval(checkBackendHealth, backendOnline ? 30000 : 3000)
+    return () => clearInterval(interval)
+  }, [backendOnline])
 
   if (loading) {
     return (
@@ -49,7 +49,7 @@ function App() {
 
   return (
     <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <Layout backendOnline={backendOnline}>
+      <Layout backendOnline={backendOnline} onRetryHealth={checkBackendHealth}>
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/upload" element={<Upload />} />

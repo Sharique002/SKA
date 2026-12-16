@@ -7,7 +7,9 @@ Write-Host "[*] Starting SKA locally (no Docker)..." -ForegroundColor Green
 Write-Host ""
 
 # Check if venv exists
-if (-not (Test-Path ".\venv\Scripts\activate.ps1")) {
+$venvPython = ".\venv\Scripts\python.exe"
+$venvPip = ".\venv\Scripts\pip.exe"
+if (-not (Test-Path $venvPython)) {
     Write-Host "[!] Virtual environment not found. Creating one..." -ForegroundColor Yellow
     python -m venv venv
     if ($LASTEXITCODE -ne 0) {
@@ -16,12 +18,9 @@ if (-not (Test-Path ".\venv\Scripts\activate.ps1")) {
     }
 }
 
-# Activate venv and install backend deps
-Write-Host "[*] Activating virtual environment..." -ForegroundColor Cyan
-& .\venv\Scripts\activate.ps1
-
+# Install backend deps directly using venv pip (avoids ExecutionPolicy issues)
 Write-Host "[*] Installing backend dependencies..." -ForegroundColor Cyan
-pip install -r requirements.txt --quiet
+& $venvPip install -r requirements.txt --quiet
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[X] Failed to install backend dependencies" -ForegroundColor Red
     exit 1
@@ -33,8 +32,29 @@ Write-Host ""
 Write-Host "[*] Starting backend on port 5000..." -ForegroundColor Cyan
 $backendJob = Start-Job -ScriptBlock {
     Set-Location $using:PWD
-    & .\venv\Scripts\activate.ps1
-    python -m backend.app
+    & ".\venv\Scripts\python.exe" -m backend.app
+}
+
+# Wait briefly for backend health check
+$backendReady = $false
+for ($i = 0; $i -lt 15; $i++) {
+    if ($backendJob.State -eq 'Failed' -or $backendJob.State -eq 'Completed') {
+        break
+    }
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:5000/api/health" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        if ($resp.StatusCode -eq 200) {
+            $backendReady = $true
+            break
+        }
+    } catch {
+        Start-Sleep -Seconds 1
+    }
+}
+
+if (-not $backendReady) {
+    Write-Host "[!] Backend did not respond yet. Logs:" -ForegroundColor Yellow
+    Receive-Job $backendJob -ErrorAction SilentlyContinue
 }
 
 # Check if frontend node_modules exist
